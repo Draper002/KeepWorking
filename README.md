@@ -1,166 +1,99 @@
-<!-- Language switcher. Keep this row identical across every README.<lang>.md. -->
 <p align="center">
   <b>English</b> &nbsp;·&nbsp;
-  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
-  <a href="README.es.md">Español</a> &nbsp;·&nbsp;
-  <a href="README.ja.md">日本語</a> &nbsp;·&nbsp;
-  <a href="README.fr.md">Français</a> &nbsp;·&nbsp;
-  <a href="README.de.md">Deutsch</a>
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<h1 align="center">☕ KeepWorking</h1>
+
+<p align="center">
+  <b>Keep your MacBook awake with the lid closed for long-running local AI tools — with strict thermal, battery, power-mode, and exit-safety guards.</b><br>
+  <sub>Menu-bar coffee cup · English &amp; 简体中文 · Derived from <a href="https://github.com/Aboudjem/Sleepless">Sleepless</a> (MIT)</sub>
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.gif">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.gif">
-    <img alt="Sleepless: keep your Mac awake with the lid closed" src="assets/hero-light.gif" width="780">
-  </picture>
-</p>
-
-<p align="center">
-  <b>Keep your MacBook awake with the lid closed, on battery, with no external display.</b><br>
-  <sub>One menu-bar switch, with an auto-off timer and a battery-floor cutoff so you never drain it flat.</sub>
-</p>
-
-<p align="center">
-  <a href="https://github.com/Aboudjem/Sleepless/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Aboudjem/Sleepless/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square&color=8B5CF6"></a>
-  <a href="https://github.com/Aboudjem/Sleepless/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Aboudjem/Sleepless?label=release&logo=apple&logoColor=white&style=flat-square&color=8B5CF6"></a>
-  <a href="https://github.com/Aboudjem/Sleepless/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aboudjem/Sleepless/total?label=downloads&style=flat-square&color=6366F1"></a>
-  <a href="https://github.com/Aboudjem/Sleepless/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Aboudjem/Sleepless?style=flat-square&color=6366F1"></a>
+  <a href="https://github.com/Draper002/KeepWorking/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Draper002/KeepWorking/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square&color=8B5CF6"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-D946EF?style=flat-square"></a>
-  <img alt="Platform: macOS 26, Apple Silicon" src="https://img.shields.io/badge/macOS%2026-Apple%20Silicon-8B5CF6?style=flat-square&logo=apple&logoColor=white">
-</p>
-<p align="center">
-  <img alt="Build provenance: attested (SLSA)" src="https://img.shields.io/badge/build%20provenance-attested-8B5CF6?style=flat-square&logo=githubactions&logoColor=white">
-  <img alt="Checksums: SHA-256" src="https://img.shields.io/badge/checksums-SHA--256-6366F1?style=flat-square">
+  <img alt="Platform: macOS 13+, Apple Silicon" src="https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon-8B5CF6?style=flat-square&logo=apple&logoColor=white">
   <img alt="Telemetry: none" src="https://img.shields.io/badge/telemetry-none-D946EF?style=flat-square">
-  <a href="https://github.com/Aboudjem/homebrew-tap"><img alt="Install: Homebrew cask" src="https://img.shields.io/badge/homebrew-cask-8B5CF6?style=flat-square&logo=homebrew&logoColor=white"></a>
-</p>
-
-<p align="center">
-  <img alt="Sleepless demo: flip the switch, set an auto-off timer, drag the battery-floor slider" src="assets/demo.gif" width="760">
 </p>
 
 > [!NOTE]
-> A closed lid sleeps your Mac, and `caffeinate` apps (KeepingYouAwake and friends) can't change that, by design. Sleepless flips the one setting that can, `pmset disablesleep`, with safety nets so it is safe to forget.
+> Closing a MacBook lid triggers hardware sleep, which `caffeinate`-based apps cannot override. KeepWorking uses `pmset disablesleep` (strictly scoped to two literal commands) so lid-closed workloads can keep running **without requiring the screen to stay on**. Behavior depends on macOS version and Apple Silicon hardware — KeepWorking does **not** claim support for every Mac model, and **never** bypasses macOS thermal, battery, login, or security protections.
 
-## Install
-
-```sh
-brew install --cask aboudjem/tap/sleepless
-/Applications/Sleepless.app/Contents/Resources/grant.sh   # one-time passwordless grant
-```
-
-| Other ways | |
-|---|---|
-| **Download** | Grab the [latest release](https://github.com/Aboudjem/Sleepless/releases/latest), unzip to `/Applications`, then approve it in **System Settings → Privacy & Security → Open Anyway** (it is ad-hoc signed). |
-| **Build from source** | `git clone https://github.com/Aboudjem/Sleepless.git && cd Sleepless && ./install.sh` (no Gatekeeper prompt). |
-
-Then click the cup in the menu bar, flip the switch, and close the lid.
+> [!WARNING]
+> **Thermal & physical safety:** Thermal monitoring uses Apple's public `ProcessInfo.thermalState` API to exit keep-awake safely on sustained `serious` or immediate `critical` pressure, and never auto-restarts. It **cannot prevent all overheating** — **never run heavy sustained workloads with the lid closed inside a bag, sleeve, or enclosed space.**
 
 ## Features
 
-| | | |
+| | Feature | Details |
 |---|---|---|
-| ☕ | **One switch** | Click the menu-bar cup, flip the toggle. |
-| ⏲️ | **Auto-off timer** | 1h or 2h with a live countdown, then off. |
-| 🔋 | **Battery floor** | Auto-off at 5–50% on battery (default 15%). |
-| 🪫 | **Low Power Mode** | Steps aside when LPM is on, on battery. |
-| 🖥️ | **No dongle** | Lid closed, on battery. No monitor, no HDMI plug. |
-| 🚀 | **Launch at login** | Optional, off by default, always starts idle. |
-| 🪶 | **Tiny + native** | One AppKit file. No Dock icon, daemon, or kext. |
+| ☕ | **Native Coffee-Cup Menu Bar (EN / 简体中文)** | Monochrome SF Symbol coffee cup: empty = off · steaming = awake · steaming + dot = awake on battery · cup + warning badge = anomaly/unknown state. Instant Simplified Chinese / English / System switching, remembered across launches. |
+| 🔁 | **Opt-In Persistent Auto-Restore** | **OFF by default.** Remembers your explicit enable intent and UTC timer deadline. After reboot/login, restores *only* if explicitly enabled, timer not expired, thermal & power are safe, and the grant works. Never re-arms after user quit, manual off, low battery, thermal stop, timer expiry, or failure. Never bypasses macOS login/FileVault. |
+| 🩺 | **Stability Self-Check & Safe Parsing** | Reads live `pmset -g` and `pmset -g batt` with explicit `.unknown` / parse-error handling — never fakes ON/OFF and never defaults unknown battery to 100%. Distinguishes AC no-battery desktops cleanly. Verifies every privileged write with bounded exponential backoff retries (no infinite loops). |
+| 🛡️ | **Exit Safety & Crash Recovery** | Normal quit stops monitors/timers, restores your prior real `SleepDisabled` state (without clobbering third-party settings), and verifies the result — alerting with manual recovery steps if restoration fails. On relaunch after crash/`kill -9`, automatically detects and cleans up leftover KeepWorking state. |
+| 🌡️ | **Thermal Protection** | Subscribes to Apple's public `ProcessInfo.thermalState`. Debounced safe exit on sustained `.serious` (30s) and immediate exit on `.critical`, with clear alerts and **no automatic restart**. |
+| ⚡ | **Power Modes & 20% Hard Battery Floor** | Built for AC long-running sessions with selectable unplug behavior (**Restore sleep**, **Battery timer**, or **Continue**). Default hard battery floor is **20%** (range 5–50%; safety notice below 15%). The hard battery floor **always** overrides user force-on and Low Power Mode. |
+| 📡 | **Opt-In Read-Only Local Monitors** | **OFF by default.** Optional local `NWPathMonitor` (zero outbound network requests) and read-only AI app/process presence check (`NSWorkspace` + `ps -axo comm=` basename only — **never** reads CLI args, tokens, prompts, or credentials). Deduplicated/throttled alerts; never auto-restarts AI apps and does not claim to read task progress or quotas. |
+| ⏱️ | **Flexible Auto-Off Timer** | `Off / 30m / 1h / 2h / 4h / 8h` + validated custom input (`1–1440m`, e.g. `45m`, `1.5h`, `2h30m`). Live countdown, timezone/DST-safe UTC deadline, guaranteed sleep restoration on expiry, and failure alerts. |
 
-**Menu-bar glyph:** empty cup = off · full cup = awake · full cup + dot = awake on battery (auto-off live).
+## Build & Install (macOS)
 
-## Sleepless vs the alternatives
+No Xcode project is required — only Apple Command Line Tools (`xcode-select --install`).
 
-| | **Sleepless** | Amphetamine | KeepingYouAwake | `caffeinate` |
-|---|:---:|:---:|:---:|:---:|
-| Awake, lid closed, no monitor | ✅ ¹ | ⚠️ ² | ❌ ³ | ❌ |
-| On battery | ✅ | ✅ | ✅ lid open | ⚠️ ⁴ |
-| Auto-off timer | ✅ | ✅ | ✅ | ❌ |
-| Auto-off on low battery | ✅ | ✅ | ✅ | ❌ |
-| Open source | ✅ MIT | ❌ App Store | ✅ MIT | Apple |
-| Cost | Free | Free | Free | Free |
+```sh
+git clone https://github.com/Draper002/KeepWorking.git
+cd KeepWorking
 
-<sub>As of 2026-06. ¹ Uses `pmset disablesleep` and reads the flag back; behavior is hardware/macOS-version dependent. ² Documents closed-display mode but is widely reported to fail on Apple Silicon on power-source changes ([AE #28](https://github.com/x74353/Amphetamine-Enhancer/issues/28)); the app is closed source. ³ Can't do lid-closed by design, it wraps `caffeinate` ([#66](https://github.com/newmarcel/KeepingYouAwake/issues/66)). ⁴ `caffeinate -i` runs on battery; `-s` is AC-only.</sub>
+# Build ./build/KeepWorking.app (never touches sudo, sleep settings, or menu bar)
+./build.sh
 
-## Use it to
+# Or build + install to /Applications + install scoped sudoers grant + user login item
+./install.sh
+```
 
-- 🤖 Finish overnight jobs lid-closed: agent runs, builds, renders, ML training.
-- 📡 Share a hotspot from your bag.
-- ⬇️ Leave big downloads, uploads, or backups running.
-- 🖥️ Keep a local server or SSH session reachable.
+Run the unprivileged pure-Swift state-machine test suite (never runs `pmset` or `sudo`):
 
-> [!TIP]
-> Set a battery floor you trust (say 20%) plus a timer, and you can walk away without babysitting the battery.
+```sh
+swift test
+```
 
-## How it works
+## Coexistence & Migration from Sleepless
 
-Sleepless toggles `pmset disablesleep` (the kernel's `SleepDisabled` flag), reads it back so the menu bar never lies, and reverts it at your battery floor, in Low Power Mode, when the timer ends, or on reboot. A GUI app can't type a password, so the installer adds a scoped sudoers rule for **exactly two commands**:
+KeepWorking is designed to live side-by-side with upstream [Sleepless](https://github.com/Aboudjem/Sleepless):
+
+- **Separate identity:** `KeepWorking.app`, bundle ID `com.draper002.KeepWorking`, LaunchAgent `com.draper002.KeepWorking.plist`, and sudoers file `/etc/sudoers.d/keepworking-disablesleep`.
+- **Non-destructive:** `./install.sh`, `./grant.sh`, and `./uninstall.sh` **never** replace, modify, expand, or delete `/Applications/Sleepless.app`, `com.aboudjem.Sleepless`, or `/etc/sudoers.d/sleepless-disablesleep`.
+- **Opt-in settings import:** KeepWorking never reads other software's preferences silently. If you want to import your previous Sleepless battery floor (including a custom 5% value, with a safety notice), click **Import Sleepless Settings…** inside the KeepWorking popover and confirm.
+
+## Safe Recovery After a Crash or Force-Kill (`kill -9`)
+
+Because `pmset disablesleep` is a runtime kernel setting, you always have three clean recovery paths if KeepWorking ever terminates abnormally:
+
+1. **Relaunch KeepWorking** — it detects leftover KeepWorking-managed `SleepDisabled = 1` on the same boot, automatically restores `disablesleep 0`, verifies the result, and notifies you.
+2. **Run one Terminal command:**
+   ```sh
+   sudo /usr/bin/pmset -a disablesleep 0
+   ```
+3. **Reboot your Mac** — macOS always resets runtime `SleepDisabled` to `0` on reboot.
+
+## Security Model & Uninstalling
+
+KeepWorking preserves upstream Sleepless's minimal two-command sudoers model at `/etc/sudoers.d/keepworking-disablesleep` (`root:wheel`, `0440`):
 
 ```
 <you> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
 ```
 
-- **Can't be widened.** sudoers matches arguments literally, no wildcards.
-- **Nothing to hijack.** No daemon, no helper script, no shell. It calls `/usr/bin/pmset` directly.
-- **Always reversible.** Reboot, the floor, the timer, or `./uninstall.sh` (which proves the grant is gone).
-
-Verify a download, no Apple account needed:
+To remove KeepWorking, its login item, and its sudoers drop-in cleanly (without touching Sleepless):
 
 ```sh
-shasum -a 256 -c SHA256SUMS
-gh attestation verify Sleepless-*.zip -R Aboudjem/Sleepless
+./uninstall.sh
 ```
 
-Full threat model, the App Store verdict, and the audit guide: [SECURITY.md](SECURITY.md) · [docs/AUDIT.md](docs/AUDIT.md).
+See [SECURITY.md](SECURITY.md) and [docs/AUDIT.md](docs/AUDIT.md) for the complete threat model and audit checklist.
 
-## FAQ
+## Attribution & License
 
-<details>
-<summary><b>Does <code>pmset disablesleep</code> still work on Apple Silicon (M1/M2/M3)?</b></summary>
+KeepWorking is derived from **[Sleepless](https://github.com/Aboudjem/Sleepless)** (baseline commit `2a690e50724ffc17440ef58e5e0c9f69c82452fa`) by **Adam Boudjemaa**.
 
-Yes. `pmset -a disablesleep 1` sets the kernel's `SleepDisabled` flag on Apple Silicon, confirmed firsthand on macOS 26.3, which keeps the Mac awake with the lid closed on battery. Verify with `pmset -g | grep SleepDisabled` (it should read `1`). Claims that it "stopped working" usually describe `caffeinate` or caffeinate-based apps, a different mechanism.
-</details>
-
-<details>
-<summary><b>Why does my Mac sleep on lid close even with Amphetamine or KeepingYouAwake?</b></summary>
-
-Those use macOS power assertions, which stop the idle timer but can't override the hardware lid-close trigger. KeepingYouAwake wraps `caffeinate`, which can't do lid-closed ([#66](https://github.com/newmarcel/KeepingYouAwake/issues/66)). `pmset disablesleep`, which Sleepless uses, can.
-</details>
-
-<details>
-<summary><b>Is it safe? Will it overheat or drain the battery?</b></summary>
-
-It is safe for light unattended work (downloads, syncs, a hotspot). Heavy sustained load with the lid fully shut reduces airflow, so use judgement. The battery floor, Low Power Mode auto-off, and the timer all stop it before it drains the Mac.
-</details>
-
-<details>
-<summary><b>Does it need sudo, a kernel extension, or a daemon?</b></summary>
-
-One tightly scoped `sudo` grant (two exact `pmset` commands) so a GUI app can flip the setting without a prompt. No kernel extension, no daemon. The whole app is a single AppKit file.
-</details>
-
-<details>
-<summary><b>How do I stop it or remove it?</b></summary>
-
-Flip the switch off, or let the timer or battery floor do it, and normal sleep returns. A reboot also resets it. `./uninstall.sh` removes the app, login item, and the sudoers grant, then proves the grant is gone.
-</details>
-
-<details>
-<summary><b>Why isn't it notarized?</b></summary>
-
-It is a personal open-source tool with no paid Apple Developer ID, so it is ad-hoc signed. Build from source to skip Gatekeeper, or use **Open Anyway** for the prebuilt app. The notarization steps are documented in [docs/AUDIT.md](docs/AUDIT.md).
-</details>
-
-## Contributing
-
-Issues and PRs welcome, especially translations and reports from other hardware. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Sleepless stays deliberately small.
-
-## License
-
-[MIT](LICENSE) © 2026 Adam Boudjemaa.
-
-<p align="center">
-  <sub>If Sleepless saved you a trip to Terminal, a ⭐ helps other people find it.</sub>
-</p>
+Licensed under the [MIT License](LICENSE) © 2026 Adam Boudjemaa; KeepWorking modifications © 2026 Draper (`Draper002/KeepWorking`).

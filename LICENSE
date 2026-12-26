@@ -1,6 +1,10 @@
 MIT License
 
 Copyright (c) 2026 Adam Boudjemaa
+KeepWorking modifications Copyright (c) 2026 Draper (https://github.com/Draper002/KeepWorking)
+
+Derived from Sleepless (https://github.com/Aboudjem/Sleepless, baseline commit
+2a690e50724ffc17440ef58e5e0c9f69c82452fa).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,168 +1,99 @@
-<!-- Language switcher. Keep this row identical across every README.<lang>.md. -->
 <p align="center">
-  <b>English</b> &nbsp;·&nbsp;
-  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
-  <a href="README.es.md">Español</a> &nbsp;·&nbsp;
-  <a href="README.ja.md">日本語</a> &nbsp;·&nbsp;
-  <a href="README.fr.md">Français</a> &nbsp;·&nbsp;
-  <a href="README.de.md">Deutsch</a>
+  <a href="README.md">English</a> &nbsp;·&nbsp;
+  <b>简体中文</b>
 </p>
 
-> 本翻译由社区或机器生成，可能落后于英文版 README。请以英文版本为准。请参阅 [English README](README.md)。
+<h1 align="center">☕ KeepWorking</h1>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.gif">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.gif">
-    <img alt="Sleepless: keep your Mac awake with the lid closed" src="assets/hero-light.gif" width="780">
-  </picture>
+  <b>面向 MacBook Air M5 等 Apple Silicon 设备的合盖长期运行 AI 工具助手 —— 具备温控、电量、电源模式与退出安全保护。</b><br>
+  <sub>菜单栏咖啡杯 · 简体中文 / English 实时切换 · 基于 <a href="https://github.com/Aboudjem/Sleepless">Sleepless</a>（MIT 协议）</sub>
 </p>
 
 <p align="center">
-  <b>合盖、使用电池、没有外接显示器，照样让 MacBook 保持唤醒。</b><br>
-  <sub>一个菜单栏开关，配自动关闭定时器和电量下限截止，让你永远不会把电耗光。</sub>
-</p>
-
-<p align="center">
-  <a href="https://github.com/Aboudjem/Sleepless/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Aboudjem/Sleepless/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square&color=8B5CF6"></a>
-  <a href="https://github.com/Aboudjem/Sleepless/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Aboudjem/Sleepless?label=release&logo=apple&logoColor=white&style=flat-square&color=8B5CF6"></a>
-  <a href="https://github.com/Aboudjem/Sleepless/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aboudjem/Sleepless/total?label=downloads&style=flat-square&color=6366F1"></a>
-  <a href="https://github.com/Aboudjem/Sleepless/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Aboudjem/Sleepless?style=flat-square&color=6366F1"></a>
+  <a href="https://github.com/Draper002/KeepWorking/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Draper002/KeepWorking/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square&color=8B5CF6"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-D946EF?style=flat-square"></a>
-  <img alt="Platform: macOS 26, Apple Silicon" src="https://img.shields.io/badge/macOS%2026-Apple%20Silicon-8B5CF6?style=flat-square&logo=apple&logoColor=white">
-</p>
-<p align="center">
-  <img alt="Build provenance: attested (SLSA)" src="https://img.shields.io/badge/build%20provenance-attested-8B5CF6?style=flat-square&logo=githubactions&logoColor=white">
-  <img alt="Checksums: SHA-256" src="https://img.shields.io/badge/checksums-SHA--256-6366F1?style=flat-square">
+  <img alt="Platform: macOS 13+, Apple Silicon" src="https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon-8B5CF6?style=flat-square&logo=apple&logoColor=white">
   <img alt="Telemetry: none" src="https://img.shields.io/badge/telemetry-none-D946EF?style=flat-square">
-  <a href="https://github.com/Aboudjem/homebrew-tap"><img alt="Install: Homebrew cask" src="https://img.shields.io/badge/homebrew-cask-8B5CF6?style=flat-square&logo=homebrew&logoColor=white"></a>
-</p>
-
-<p align="center">
-  <img alt="Sleepless demo: flip the switch, set an auto-off timer, drag the battery-floor slider" src="assets/demo.gif" width="760">
 </p>
 
 > [!NOTE]
-> 合上盖子会让 Mac 睡眠，基于 `caffeinate` 的应用（KeepingYouAwake 之类）从设计上就改变不了这件事。Sleepless 切换的是唯一能做到的那个设置，`pmset disablesleep`，再配上安全机制，所以你大可放心地把它忘掉。
+> 合盖会触发 macOS 硬件级休眠，常规 `caffeinate` 应用无法覆盖。KeepWorking 通过严格限定两条命令的 `pmset disablesleep` 保持合盖运行，**不要求屏幕常亮**。实际表现取决于具体 Apple Silicon 硬件与 macOS 版本，**不声称适配所有硬件**，也**绝不绕过** macOS 登录、温控、电池或系统安全保护。
 
-## 安装
+> [!WARNING]
+> **温度与物理散热提示：** 温度保护基于 Apple 公开 API `ProcessInfo.thermalState`，在持续 `serious`（去抖 30 秒）或立即检测到 `critical` 时安全退出防休眠且不会自动重启。该机制**不能保证避免所有过热情况** —— **切勿将合盖的 MacBook 放入包内、内胆包或密闭空间中长时间高负载运行。**
+
+## 核心特性
+
+| | 功能 | 说明 |
+|---|---|---|
+| ☕ | **咖啡杯菜单栏与中英文界面** | 保留原生单色 SF Symbols 咖啡杯：空杯 = 关闭 · 热杯 = 保持唤醒 · 热杯+圆点 = 电池供电受保护 · 咖啡杯+警示标 = 状态异常/未知。支持简体中文 / English / 跟随系统实时切换并持久记住。 |
+| 🔁 | **可选的登录自动恢复** | **默认关闭。** 记住上次明确启用意图与 UTC 定时截止时间；重启/登录后仅当该开关明确开启、定时未过期、温度与电源均安全且授权正常时才恢复。发生故障、低电量、温控退出、定时到期、用户退出或手动关闭后绝不反复自动开启；不绕过登录或 FileVault 安全机制。 |
+| 🩺 | **稳定性自检与严格解析** | 真实读取 `pmset -g` 与 `pmset -g batt`；读取失败或解析异常时明确显示「状态未知」，绝不假报开启或关闭，也绝不把未知电量误报为 100%。正确识别无电池桌面供电状态；每次写入后二次回读校验，失败时受控退避重试并自动终止，不陷入死循环。 |
+| 🛡️ | **退出安全与异常遗留恢复** | 正常退出或关闭时停掉全部定时与监控，按原真实状态安全恢复（不擅自覆盖第三方既有 `SleepDisabled` 设置）并验证执行结果，失败绝不假装成功。崩溃或被 `kill -9` 后，下次同次启动自动识别并恢复遗留状态。 |
+| 🌡️ | **温度保护** | 监听 Apple 公开 `ProcessInfo.thermalState`：持续 `serious` 去抖后安全退出，`critical` 立即退出并阻止开启，发出明确告警且绝不自动重启。 |
+| ⚡ | **电源模式与 20% 低电量底线** | 适合 AC 外接长期运行；拔电时可选 **恢复休眠 / 电池定时 / 继续运行**。默认低电量硬底线为 **20%**（可调 5–50%，低于 15% 显示安全提示），硬电量底线始终优先于用户强制开启与低耗电模式。 |
+| 📡 | **选配只读本机网络与 AI 应用状态** | **默认关闭。** 网络路径监听使用本机 `NWPathMonitor`（不发送外部网络请求）；应用状态仅只读检查本机运行列表（`NSWorkspace` + `ps -axo comm=` 仅取进程基名，**绝不读取或记录命令行参数、凭证、Token 或会话内容**）。异常通知去重并节流，不自动重启 AI 程序，不依赖远程服务，不宣称可读取任务进度或额度。 |
+| ⏱️ | **灵活自动关闭定时** | 支持 `关闭 / 30m / 1h / 2h / 4h / 8h` 及自定义合法区间（`1–1440` 分钟，如 `45m`、`1.5h`、`2h30m`）。实时倒计时、基于 UTC 时间戳抗时区与重启变化、到期保证恢复休眠、恢复失败明确告警。 |
+
+## 构建与安装（macOS）
+
+无需 Xcode 工程，仅需 Apple Command Line Tools（`xcode-select --install`）：
 
 ```sh
-brew install --cask aboudjem/tap/sleepless
-/Applications/Sleepless.app/Contents/Resources/grant.sh   # one-time passwordless grant
+git clone https://github.com/Draper002/KeepWorking.git
+cd KeepWorking
+
+# 仅构建 ./build/KeepWorking.app（绝不触碰 sudo、系统休眠或菜单栏）
+./build.sh
+
+# 或构建并安装到 /Applications + 安装最小权限 sudoers 授权 + 用户登录项
+./install.sh
 ```
 
-| 其他方式 | |
-|---|---|
-| **直接下载** | 获取[最新发布版本](https://github.com/Aboudjem/Sleepless/releases/latest)，解压到 `/Applications`，然后在 **系统设置 → 隐私与安全性 → 仍要打开** 里批准它（它是临时签名 ad-hoc）。 |
-| **从源码构建** | `git clone https://github.com/Aboudjem/Sleepless.git && cd Sleepless && ./install.sh`（不会有 Gatekeeper 提示）。 |
+运行无特权纯 Swift 状态机单元测试（严禁调用真实 `pmset` 或 `sudo`）：
 
-然后点击菜单栏里的咖啡杯，拨动开关，合上盖子。
+```sh
+swift test
+```
 
-## 功能特性
+## 与原版 Sleepless 共存及可选迁移
 
-| | | |
-|---|---|---|
-| ☕ | **一个开关** | 点击菜单栏里的咖啡杯，拨动开关。 |
-| ⏲️ | **自动关闭定时器** | 1 小时或 2 小时，带实时倒计时，到点关闭。 |
-| 🔋 | **电量下限** | 电池供电时在 5–50% 自动关闭（默认 15%）。 |
-| 🪫 | **Low Power Mode** | 电池供电下若 LPM 开启，自动让位。 |
-| 🖥️ | **无需转接** | 合盖、电池供电即可。不用显示器，不用 HDMI 插头。 |
-| 🚀 | **登录时启动** | 可选，默认关闭，始终以关闭状态启动。 |
-| 🪶 | **小巧且原生** | 一个 AppKit 文件。无 Dock 图标、守护进程或 kext。 |
+KeepWorking 与原版 [Sleepless](https://github.com/Aboudjem/Sleepless) 完全独立共存：
 
-**菜单栏图标：** 空杯 = 关闭 · 满杯 = 唤醒 · 满杯加一个点 = 电池供电下唤醒（自动关闭生效中）。
+- **独立标识：** `KeepWorking.app`、Bundle ID `com.draper002.KeepWorking`、登录项 `com.draper002.KeepWorking.plist`、以及独立 sudoers 规则 `/etc/sudoers.d/keepworking-disablesleep`。
+- **不破坏原版：** `./install.sh`、`./grant.sh` 和 `./uninstall.sh` **绝不会**静默替换、修改、扩大或删除 `/Applications/Sleepless.app`、`com.aboudjem.Sleepless` 或 `/etc/sudoers.d/sleepless-disablesleep`。
+- **手动可选迁移：** KeepWorking 绝不擅自读取其他软件数据。如需导入原版 Sleepless 的电量底线（例如原有手动 5% 设置，导入时会附带低电量安全提示），可在弹窗底部点击 **迁移 Sleepless 设置…** 并确认。
 
-## Sleepless 与其他方案对比
+## 崩溃或强杀（`kill -9`）后的安全恢复方式
 
-| | **Sleepless** | Amphetamine | KeepingYouAwake | `caffeinate` |
-|---|:---:|:---:|:---:|:---:|
-| 合盖、无显示器时保持唤醒 | ✅ ¹ | ⚠️ ² | ❌ ³ | ❌ |
-| 电池供电 | ✅ | ✅ | ✅ 开盖 | ⚠️ ⁴ |
-| 自动关闭定时器 | ✅ | ✅ | ✅ | ❌ |
-| 低电量时自动关闭 | ✅ | ✅ | ✅ | ❌ |
-| 开源 | ✅ MIT | ❌ App Store | ✅ MIT | Apple |
-| 价格 | 免费 | 免费 | 免费 | 免费 |
+由于 `pmset disablesleep` 属于运行时内核标记，若程序异常退出，您可通过以下任意一种方式安全恢复正常休眠：
 
-<sub>数据截至 2026-06。¹ 使用 `pmset disablesleep` 并把标志读回来；具体表现取决于硬件和 macOS 版本。² 有记载支持合盖显示模式，但被普遍反映会在电源切换时于 Apple Silicon 上失效（[AE #28](https://github.com/x74353/Amphetamine-Enhancer/issues/28)）；应用本身闭源。³ 从设计上就做不到合盖唤醒，因为它封装的是 `caffeinate`（[#66](https://github.com/newmarcel/KeepingYouAwake/issues/66)）。⁴ `caffeinate -i` 可在电池供电下运行；`-s` 仅在接通电源时有效。</sub>
+1. **重新打开 KeepWorking** —— 程序会自动识别同次开机下遗留的由 KeepWorking 开启的防休眠状态，自动执行 `disablesleep 0` 并回读验证。
+2. **在终端手动执行一条命令：**
+   ```sh
+   sudo /usr/bin/pmset -a disablesleep 0
+   ```
+3. **重启 Mac** —— macOS 重启时会自动将运行时 `SleepDisabled` 归零。
 
-## 用它来……
+## 最小权限与卸载
 
-- 🤖 合盖跑完通宵任务：智能体运行、构建、渲染、ML 训练。
-- 📡 从包里共享一个热点。
-- ⬇️ 让大文件下载、上传或备份继续运行。
-- 🖥️ 让本地服务器或 SSH 会话保持可达。
-
-> [!TIP]
-> 设一个你信得过的电量下限（比如 20%）再加一个定时器，你就能放心走开，不用一直盯着电量。
-
-## 工作原理
-
-Sleepless 切换 `pmset disablesleep`（内核的 `SleepDisabled` 标志），把它读回来让菜单栏绝不撒谎，并在到达你的电量下限、进入 Low Power Mode、定时器结束或重启时把它还原。GUI 应用没法输入密码，所以安装程序会加一条范围严格限定的 sudoers 规则，**只允许两条命令**：
+KeepWorking 保持原版最小权限原则，`/etc/sudoers.d/keepworking-disablesleep`（`root:wheel`，`0440`）仅允许两条字面精确命令，没有任何通配符：
 
 ```
 <you> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
 ```
 
-- **无法被放宽。** sudoers 按字面匹配参数，没有通配符。
-- **没有可劫持的东西。** 没有守护进程、辅助脚本或 shell。它直接调用 `/usr/bin/pmset`。
-- **始终可逆。** 重启、电量下限、定时器，或 `./uninstall.sh`（它会证明授权已经清除）。
-
-验证一个下载，无需 Apple 账户：
+完全移除 KeepWorking、登录项及其 sudoers 授权（不会影响已有的 Sleepless）：
 
 ```sh
-shasum -a 256 -c SHA256SUMS
-gh attestation verify Sleepless-*.zip -R Aboudjem/Sleepless
+./uninstall.sh
 ```
 
-完整威胁模型、为何无法上架 App Store，以及审计指南：[SECURITY.md](SECURITY.md) · [docs/AUDIT.md](docs/AUDIT.md)。
+完整威胁模型与审计指南请参阅 [SECURITY.md](SECURITY.md) 与 [docs/AUDIT.md](docs/AUDIT.md)。
 
-## 常见问题
+## 开源致谢与许可证
 
-<details>
-<summary><b><code>pmset disablesleep</code> 在 Apple Silicon（M1/M2/M3）上还有效吗？</b></summary>
+KeepWorking 衍生自 **Adam Boudjemaa** 的开源项目 **[Sleepless](https://github.com/Aboudjem/Sleepless)**（基线提交 `2a690e50724ffc17440ef58e5e0c9f69c82452fa`）。
 
-有效。`pmset -a disablesleep 1` 会在 Apple Silicon 上设置内核的 `SleepDisabled` 标志，已在 macOS 26.3 上第一手确认，能让 Mac 在合盖、电池供电下保持唤醒。用 `pmset -g | grep SleepDisabled` 验证（应读作 `1`）。说它“不再有效”的说法，通常描述的是 `caffeinate` 或基于 caffeinate 的应用，那是另一套机制。
-</details>
-
-<details>
-<summary><b>为什么装了 Amphetamine 或 KeepingYouAwake，合盖时 Mac 还是会睡眠？</b></summary>
-
-那些工具用的是 macOS 电源断言，它能停掉空闲计时器，却无法覆盖硬件层面的合盖触发。KeepingYouAwake 封装的是 `caffeinate`，做不到合盖唤醒（[#66](https://github.com/newmarcel/KeepingYouAwake/issues/66)）。而 Sleepless 使用的 `pmset disablesleep` 可以。
-</details>
-
-<details>
-<summary><b>合盖运行安全吗？会过热或耗光电池吗？</b></summary>
-
-对于下载、同步、共享热点这类轻量、无人看管的任务来说是安全的。完全合盖下长时间高负载会限制散热气流，所以请自己掂量。电量下限、Low Power Mode 自动关闭和定时器都会在 Mac 电量见底之前把它停下来。
-</details>
-
-<details>
-<summary><b>它需要 sudo、内核扩展或后台守护进程吗？</b></summary>
-
-它需要一条范围严格限定的 `sudo` 授权（两条精确的 `pmset` 命令），这样 GUI 应用才能在不弹密码提示的情况下切换设置。没有内核扩展，也没有守护进程。整个应用就是一个 AppKit 文件。
-</details>
-
-<details>
-<summary><b>怎样停止它或移除它？</b></summary>
-
-把开关关掉，或者让定时器或电量下限替你关掉它，正常睡眠就会恢复。重启同样会把它重置。`./uninstall.sh` 会移除应用、登录项和 sudoers 授权，然后证明授权已经清除。
-</details>
-
-<details>
-<summary><b>为什么它没有公证？</b></summary>
-
-它是一个个人的开源工具，没有付费的 Apple Developer ID，所以采用临时签名（ad-hoc）。从源码构建可以跳过 Gatekeeper，或者对预构建的应用使用 **仍要打开**。公证步骤记录在 [docs/AUDIT.md](docs/AUDIT.md) 中。
-</details>
-
-## 参与贡献
-
-欢迎提交 Issue 和 PR，尤其欢迎翻译以及来自其他硬件的测试报告。请参阅 [CONTRIBUTING.md](CONTRIBUTING.md) 和[行为准则](CODE_OF_CONDUCT.md)。Sleepless 会刻意保持小巧。
-
-## 许可证
-
-[MIT](LICENSE) © 2026 Adam Boudjemaa。
-
-<p align="center">
-  <sub>如果 Sleepless 帮你省去了一趟终端，点个 ⭐ 能帮助更多人发现它。</sub>
-</p>
+遵循 [MIT 许可证](LICENSE) © 2026 Adam Boudjemaa；KeepWorking 修改部分 © 2026 Draper（`Draper002/KeepWorking`）。

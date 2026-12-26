@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
-# build.sh — compile Sleepless.app from source with the Command Line Tools only.
+# build.sh — compile KeepWorking.app from source with the Command Line Tools only.
 #
-# No Xcode project, no Package.swift: just `swiftc` + a hand-assembled .app bundle,
-# ad-hoc signed. Works from any clone (no hardcoded paths or usernames).
+# Derived from Sleepless (MIT License, Copyright (c) 2026 Adam Boudjemaa).
+# KeepWorking modifications Copyright (c) 2026 Draper (Draper002/KeepWorking).
+#
+# No Xcode project required: just `swiftc` + a hand-assembled .app bundle, ad-hoc signed.
+# Works from any clone (no hardcoded paths or usernames).
 #
 # Usage:
-#   ./build.sh                      # build into ./build/Sleepless.app
+#   ./build.sh                      # build into ./build/KeepWorking.app
 #   ./build.sh /Applications        # build straight into /Applications
 #   DEST=/Applications ./build.sh   # same, via env
-#   ./build.sh --regen-icon         # re-render the .icns from make-icon.swift first
+#   ./build.sh --regen-icon         # re-render assets/KeepWorking.icns from make-icon.swift first
 #
-# It NEVER touches sudo, sleep settings, or the menu bar. Use install.sh for the
-# passwordless grant + login item.
+# Security constraint (preserved from upstream):
+#   It NEVER touches sudo, sleep settings, or the menu bar.
+#   Use install.sh / grant.sh for the one-time passwordless grant.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="Sleepless"
-# macOS arm64 target. Sleepless is verified on macOS 26 (Tahoe) / Apple Silicon.
-# Override with TARGET=... (e.g. CI on a runner whose SDK predates macOS 26).
+APP_NAME="KeepWorking"
+# macOS arm64 target. Override with TARGET=... (e.g. CI uses arm64-apple-macos13.0).
 TARGET="${TARGET:-arm64-apple-macos26.0}"
 
 # Destination: first non-flag arg, else $DEST, else ./build
@@ -43,21 +46,33 @@ command -v swiftc >/dev/null || { echo "error: swiftc not found. Install the Com
 
 # 1. Optionally regenerate the icon from the SF Symbol (needs a GUI session for AppKit).
 ICNS="$REPO/assets/$APP_NAME.icns"
+FALLBACK_ICNS="$REPO/assets/Sleepless.icns"
 if [ "$REGEN_ICON" = "1" ]; then
   echo "==> Regenerating icon from make-icon.swift"
   TMP_ICON="$(mktemp -d)"
   swiftc -O -framework AppKit "$REPO/make-icon.swift" -o "$TMP_ICON/mkicon"
   "$TMP_ICON/mkicon" "$TMP_ICON"
-  iconutil -c icns "$TMP_ICON/$APP_NAME.iconset" -o "$REPO/assets/$APP_NAME.icns"
+  iconutil -c icns "$TMP_ICON/$APP_NAME.iconset" -o "$ICNS"
   rm -rf "$TMP_ICON"
 fi
-[ -f "$ICNS" ] || { echo "error: missing $ICNS (run ./build.sh --regen-icon)" >&2; exit 1; }
 
-# 2. Compile the executable.
-echo "==> Compiling App.swift"
+if [ ! -f "$ICNS" ] && [ -f "$FALLBACK_ICNS" ]; then
+  ICNS="$FALLBACK_ICNS"
+fi
+[ -f "$ICNS" ] || { echo "error: missing app icon (run ./build.sh --regen-icon)" >&2; exit 1; }
+
+# 2. Compile the pure-Swift core + AppKit shell executable.
+echo "==> Compiling KeepWorkingCore + App.swift"
 BIN_TMP="$(mktemp -d)"
-swiftc -O -parse-as-library -target "$TARGET" -framework AppKit -framework ServiceManagement \
-  "$REPO/App.swift" -o "$BIN_TMP/$APP_NAME"
+swiftc -O -parse-as-library -target "$TARGET" \
+  -framework AppKit -framework ServiceManagement -framework Network \
+  "$REPO/Sources/KeepWorkingCore/Models.swift" \
+  "$REPO/Sources/KeepWorkingCore/Parsers.swift" \
+  "$REPO/Sources/KeepWorkingCore/Localization.swift" \
+  "$REPO/Sources/KeepWorkingCore/Protocols.swift" \
+  "$REPO/Sources/KeepWorkingCore/KeepWorkingEngine.swift" \
+  "$REPO/App.swift" \
+  -o "$BIN_TMP/$APP_NAME"
 
 # 3. Assemble the bundle: Contents/{Info.plist, MacOS/<exe>, Resources/<name>.icns}
 echo "==> Assembling bundle"
@@ -67,8 +82,7 @@ cp "$REPO/Info.plist" "$CONTENTS/Info.plist"
 cp "$BIN_TMP/$APP_NAME" "$CONTENTS/MacOS/$APP_NAME"
 cp "$ICNS" "$CONTENTS/Resources/$APP_NAME.icns"
 chmod +x "$CONTENTS/MacOS/$APP_NAME"
-# Ship the grant + uninstall scripts inside the bundle so Homebrew-cask users (who get
-# only the .app) can run the one-time passwordless grant and a clean uninstall.
+# Ship grant + uninstall scripts inside the bundle for standalone users.
 cp "$REPO/grant.sh" "$REPO/uninstall.sh" "$CONTENTS/Resources/"
 chmod +x "$CONTENTS/Resources/grant.sh" "$CONTENTS/Resources/uninstall.sh"
 rm -rf "$BIN_TMP"
@@ -81,5 +95,5 @@ codesign --verify --verbose=1 "$APP" 2>&1 | sed 's/^/    /' || true
 echo ""
 echo "✅ Built $APP"
 echo "   Launch it:  open \"$APP\""
-echo "   For lid-closed-on-battery to actually work, run ./install.sh once to add the"
-echo "   passwordless grant (it explains exactly what it installs)."
+echo "   For lid-closed keep-awake to work, run ./install.sh (or grant.sh) once to add the"
+echo "   minimum-privilege passwordless grant (it explains exactly what it installs)."

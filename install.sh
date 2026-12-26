@@ -1,30 +1,43 @@
 #!/usr/bin/env bash
-# install.sh — build Sleepless, install it to /Applications, add the passwordless
-# grant that lets it toggle lid-close sleep, and (optionally) start it at login.
+# install.sh — build KeepWorking, install it to /Applications, add the minimum-privilege
+# passwordless grant, and install a user-session login item.
 #
-# This is the ONLY script that touches sudo. It tells you exactly what it will write
-# before it writes it. To back everything out, run ./uninstall.sh.
+# Derived from Sleepless (MIT License, Copyright (c) 2026 Adam Boudjemaa).
+# KeepWorking modifications Copyright (c) 2026 Draper (Draper002/KeepWorking).
+#
+# Security & coexistence guarantees:
+#   - Never silently replaces, modifies, or deletes an existing Sleepless.app, its
+#     LaunchAgent, its UserDefaults, or /etc/sudoers.d/sleepless-disablesleep.
+#   - Never widens the sudoers grant beyond the exact two pmset commands.
+#   - Starts idle on login unless the user explicitly opts into Auto-Restore inside the app.
+#   - Back everything out cleanly with ./uninstall.sh.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="Sleepless"
+APP_NAME="KeepWorking"
 APP="/Applications/$APP_NAME.app"
-BUNDLE_ID="com.aboudjem.Sleepless"
-SUDOERS_DST="/etc/sudoers.d/sleepless-disablesleep"
+BUNDLE_ID="com.draper002.KeepWorking"
+SUDOERS_DST="/etc/sudoers.d/keepworking-disablesleep"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/$BUNDLE_ID.plist"
 USER_NAME="$(id -un)"
 
-echo "Sleepless installer"
-echo "==================="
+echo "KeepWorking installer"
+echo "====================="
+if [ -d "/Applications/Sleepless.app" ] || [ -f "/etc/sudoers.d/sleepless-disablesleep" ]; then
+  echo "Note: Existing Sleepless installation detected."
+  echo "      KeepWorking installs side-by-side and will NOT replace or delete Sleepless."
+  echo ""
+fi
 echo "This will:"
 echo "  1. Build $APP_NAME.app and copy it to /Applications."
-echo "  2. Install a passwordless sudo grant at $SUDOERS_DST so the app can flip"
-echo "     lid-close sleep without prompting. The grant (root:wheel, 0440) is EXACTLY:"
+echo "  2. Install a passwordless sudo grant at $SUDOERS_DST (root:wheel, 0440) for EXACTLY:"
 echo ""
 echo "       $USER_NAME ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
 echo ""
 echo "     That is the only thing it permits — turn lid-close sleep on or off. Nothing else."
-echo "  3. Add a login item (~/Library/LaunchAgents/$BUNDLE_ID.plist) so it starts at login."
+echo "  3. Add a user-session login item (~/Library/LaunchAgents/$BUNDLE_ID.plist)."
+echo "     (KeepWorking starts idle at login; Auto-Restore is OFF by default and never"
+echo "     bypasses macOS login or security protections.)"
 echo ""
 read -r -p "Continue? [y/N] " reply
 case "$reply" in [yY]*) ;; *) echo "Aborted."; exit 1 ;; esac
@@ -37,7 +50,7 @@ DEST=/Applications "$REPO/build.sh" /Applications
 echo "==> Installing passwordless grant (you'll be asked for your password once)"
 "$REPO/grant.sh" --yes
 
-# 3. Login item.
+# 3. User-session login item (never a root LaunchDaemon).
 echo "==> Installing login item"
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$LAUNCH_AGENT" <<PLIST
@@ -60,6 +73,6 @@ launchctl bootstrap "gui/$(id -u)" "$LAUNCH_AGENT" 2>/dev/null || true
 open "$APP"
 
 echo ""
-echo "✅ Installed. The coffee cup is in your menu bar — click it to toggle."
-echo "   Turn ON, close the lid: your Mac stays awake on battery (auto-off at the floor you set)."
-echo "   To remove everything (including the grant): ./uninstall.sh"
+echo "✅ Installed $APP_NAME."
+echo "   Click the coffee cup in your menu bar to configure power mode, timer, and language."
+echo "   To remove KeepWorking and its grant (without touching Sleepless): ./uninstall.sh"
