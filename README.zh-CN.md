@@ -54,6 +54,10 @@ cd KeepWorking
 运行无特权纯 Swift 状态机单元测试（严禁调用真实 `pmset` 或 `sudo`）：
 
 ```sh
+# 仅需 Command Line Tools（无需完整 Xcode / XCTest）
+bash ./test-clt.sh
+
+# 或在具备完整 Xcode / XCTest 的环境中通过 SwiftPM 运行
 swift test
 ```
 

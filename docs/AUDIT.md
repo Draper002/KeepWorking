@@ -16,7 +16,9 @@ License © 2026 Adam Boudjemaa, baseline `2a690e50724ffc17440ef58e5e0c9f69c82452
 | [`keepworking.sudoers.template`](../keepworking.sudoers.template) / [`grant.sh`](../grant.sh) | Installs `/etc/sudoers.d/keepworking-disablesleep` (`root:wheel`, `0440`) with `visudo -cf` validation for exactly those two literal commands. Never modifies `/etc/sudoers.d/sleepless-disablesleep`. |
 | [`build.sh`](../build.sh) | `swiftc` + ad-hoc signed `.app` bundle. Never touches `sudo`, sleep settings, or menu bar. |
 | [`uninstall.sh`](../uninstall.sh) | Restores normal sleep, removes KeepWorking app/login item/grant only, validates `visudo -c`, and verifies revocation without touching Sleepless. |
-| [`Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift) | Unprivileged XCTest suite using deterministic fakes (zero calls to real `pmset`, `sudo`, or host settings). |
+| [`Tests/KeepWorkingCoreTests/KeepWorkingTestSuite.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingTestSuite.swift) | Shared pure-Foundation 18-test suite and deterministic fakes (zero `pmset`, `sudo`, or host changes). |
+| [`Tests/KeepWorkingCoreCLIRunner/main.swift`](../Tests/KeepWorkingCoreCLIRunner/main.swift) / [`test-clt.sh`](../test-clt.sh) | Standalone CLT runner compiling in an isolated temp dir with `swiftc -warnings-as-errors` (no Xcode/XCTest required). |
+| [`Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift) | XCTest adapter running the same 18 tests under `swift test` in full Xcode / CI. |
 
 ## Verify Locally on macOS
 
@@ -24,13 +26,16 @@ License © 2026 Adam Boudjemaa, baseline `2a690e50724ffc17440ef58e5e0c9f69c82452
 # 1. Inspect the single privileged sudoers file installed by KeepWorking
 sudo cat /etc/sudoers.d/keepworking-disablesleep
 
-# 2. Validate shell scripts without executing privileged steps
-bash -n build.sh grant.sh install.sh uninstall.sh
+# 2. Validate shell scripts individually without executing privileged steps
+for s in build.sh grant.sh install.sh uninstall.sh test-clt.sh; do bash -n "$s"; done
 
-# 3. Run the unprivileged pure-Swift unit test suite
+# 3. Run the unprivileged pure-Swift tests (CLT-only, no Xcode required)
+bash ./test-clt.sh
+
+# 4. (Optional, requires full Xcode / XCTest) Run via SwiftPM
 swift test --verbose -Xswiftc -warnings-as-errors
 
-# 4. Build from source (zero-warning check via build.sh)
+# 5. Build from source (zero-warning check via build.sh)
 ./build.sh
 ```
 
@@ -38,9 +43,10 @@ swift test --verbose -Xswiftc -warnings-as-errors
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on `macos-latest`:
 
-1. Shell syntax checks (`bash -n`)
-2. Unprivileged `swift test -Xswiftc -warnings-as-errors`
-3. Full `swiftc -O -parse-as-library` compile with zero-warning gate
-4. `KeepWorking.app` bundle assembly via `./build.sh`
+1. Per-script shell syntax checks (`for s in ...; do bash -n "$s"; done`)
+2. Standalone CLT pure-Swift test runner (`bash ./test-clt.sh`, `swiftc -warnings-as-errors`)
+3. Unprivileged XCTest suite (`swift test -Xswiftc -warnings-as-errors`)
+4. Full `swiftc -O -parse-as-library` compile with zero-warning gate
+5. `KeepWorking.app` bundle assembly via `./build.sh`
 
 No CI step runs `sudo`, modifies `pmset`, or alters host settings.

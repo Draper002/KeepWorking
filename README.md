@@ -54,6 +54,10 @@ cd KeepWorking
 Run the unprivileged pure-Swift state-machine test suite (never runs `pmset` or `sudo`):
 
 ```sh
+# Works with Command Line Tools only (no Xcode / no XCTest required)
+bash ./test-clt.sh
+
+# Or with full Xcode / SwiftPM (XCTest)
 swift test
 ```
 

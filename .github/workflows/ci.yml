@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Test & Build (SwiftPM + swiftc, macos-latest)
+    name: Test & Build (CLT + SwiftPM + swiftc, macos-latest)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,15 +23,25 @@ jobs:
           swiftc --version
           echo "SDK: $(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo n/a)"
 
-      - name: Validate shell scripts (syntax only, no sudo/pmset)
+      - name: Validate shell scripts individually (syntax only, no sudo/pmset)
         run: |
           set -euo pipefail
-          bash -n build.sh grant.sh install.sh uninstall.sh
+          for script in build.sh grant.sh install.sh uninstall.sh test-clt.sh; do
+            echo "Checking syntax: $script"
+            bash -n "$script"
+          done
+
+      - name: Run standalone CLT pure-Swift test runner (no Xcode/XCTest)
+        run: |
+          set -euo pipefail
+          # Runs all 18 pure-Swift state-machine tests in an isolated temp dir using
+          # swiftc -warnings-as-errors only. Zero calls to real pmset, sudo, or host state.
+          bash ./test-clt.sh
 
       - name: Run unprivileged KeepWorkingCore XCTest suite
         run: |
           set -euo pipefail
-          # Pure state-machine tests only: zero calls to real pmset, sudo, osascript,
+          # Pure state-machine XCTest adapter: zero calls to real pmset, sudo, osascript,
           # or host power/network settings.
           swift test --verbose -Xswiftc -warnings-as-errors
 
