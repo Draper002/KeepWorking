@@ -16,9 +16,9 @@ License © 2026 Adam Boudjemaa, baseline `2a690e50724ffc17440ef58e5e0c9f69c82452
 | [`keepworking.sudoers.template`](../keepworking.sudoers.template) / [`grant.sh`](../grant.sh) | Installs `/etc/sudoers.d/keepworking-disablesleep` (`root:wheel`, `0440`) with `visudo -cf` validation for exactly those two literal commands. Never modifies `/etc/sudoers.d/sleepless-disablesleep`. |
 | [`build.sh`](../build.sh) | `swiftc` + ad-hoc signed `.app` bundle. Never touches `sudo`, sleep settings, or menu bar. |
 | [`uninstall.sh`](../uninstall.sh) | Restores normal sleep, removes KeepWorking app/login item/grant only, validates `visudo -c`, and verifies revocation without touching Sleepless. |
-| [`Tests/KeepWorkingCoreTests/KeepWorkingTestSuite.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingTestSuite.swift) | Shared pure-Foundation 18-test suite and deterministic fakes (zero `pmset`, `sudo`, or host changes). |
+| [`Tests/KeepWorkingCoreTests/KeepWorkingTestSuite.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingTestSuite.swift) | Shared pure-Foundation 24-test suite and deterministic fakes (zero `pmset`, `sudo`, or host changes). |
 | [`Tests/KeepWorkingCoreCLIRunner/main.swift`](../Tests/KeepWorkingCoreCLIRunner/main.swift) / [`test-clt.sh`](../test-clt.sh) | Standalone CLT runner compiling in an isolated temp dir with `swiftc -warnings-as-errors` (no Xcode/XCTest required). |
-| [`Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift) | XCTest adapter running the same 18 tests under `swift test` in full Xcode / CI. |
+| [`Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift`](../Tests/KeepWorkingCoreTests/KeepWorkingCoreTests.swift) | XCTest adapter running the same 24 tests under `swift test` in full Xcode / CI. |
 
 ## Verify Locally on macOS
 

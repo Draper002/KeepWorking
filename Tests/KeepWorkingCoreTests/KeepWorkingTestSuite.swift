@@ -1,4 +1,4 @@
-// KeepWorkingTestSuite.swift — Shared pure-Foundation 18-test suite and deterministic
+// KeepWorkingTestSuite.swift — Shared pure-Foundation 24-test suite and deterministic
 // test doubles for KeepWorkingCore.
 //
 // Zero dependency on XCTest, AppKit, pmset, sudo, osascript, or real system state:
@@ -267,7 +267,7 @@ private final class RecordingNotifications: NotificationSinkProtocol {
     }
 }
 
-// MARK: - Shared 18-Case Pure Logic Test Suite
+// MARK: - Shared 24-Case Pure Logic Test Suite
 
 enum KeepWorkingCoreTestSuite {
     struct TestCaseEntry {
@@ -347,6 +347,30 @@ enum KeepWorkingCoreTestSuite {
         TestCaseEntry(
             name: "testBilingualLocalizationAndExplicitSleeplessMigration",
             run: testBilingualLocalizationAndExplicitSleeplessMigration
+        ),
+        TestCaseEntry(
+            name: "testThermalCriticalAndSeriousWriteFailureAndGrantRevokedShowHonestFailureWithoutClaimingStopped",
+            run: testThermalCriticalAndSeriousWriteFailureAndGrantRevokedShowHonestFailureWithoutClaimingStopped
+        ),
+        TestCaseEntry(
+            name: "testWriteOkButReadbackStillOnOrUnknownNeverClaimsRestoredAndRecoversOnReadback",
+            run: testWriteOkButReadbackStillOnOrUnknownNeverClaimsRestoredAndRecoversOnReadback
+        ),
+        TestCaseEntry(
+            name: "testOtherSafetyDisableFailuresBatteryFloorAndUnplugNeverClaimRestored",
+            run: testOtherSafetyDisableFailuresBatteryFloorAndUnplugNeverClaimRestored
+        ),
+        TestCaseEntry(
+            name: "testContinuousThermalFailureEnforcesFiniteRetriesNoOverwriteNoSpamAndAllowsManualRecovery",
+            run: testContinuousThermalFailureEnforcesFiniteRetriesNoOverwriteNoSpamAndAllowsManualRecovery
+        ),
+        TestCaseEntry(
+            name: "testUnknownReadbackWhileAppManagedStillTriggersSafetyGuards",
+            run: testUnknownReadbackWhileAppManagedStillTriggersSafetyGuards
+        ),
+        TestCaseEntry(
+            name: "testExternalOnOwnershipConflictRefusesClaimAndNeverModifiesOtherToolsSwitch",
+            run: testExternalOnOwnershipConflictRefusesClaimAndNeverModifiesOtherToolsSwitch
         ),
     ]
 
@@ -1104,5 +1128,389 @@ enum KeepWorkingCoreTestSuite {
         ctx.assertEqual(h.engine.settings.batteryFloorPercent, 5)
         ctx.assertTrue(h.engine.healthIssues.contains(.lowFloorWarning(percent: 5)))
         ctx.assertTrue(migrated.message.contains("安全提示"))
+    }
+
+    // MARK: - 10. Security Review Regressions: Honest Failure Copy, Bounded Retries, Unknown Readback & External Ownership
+
+    static func testThermalCriticalAndSeriousWriteFailureAndGrantRevokedShowHonestFailureWithoutClaimingStopped(_ ctx: TestAssertionContext) {
+        // Case A: Critical thermal with fake write failure (EN) — MUST NOT claim stopped!
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .en))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.nextDisableResult = .failed(exitCode: 1, message: "pmset io error")
+            h.metrics.thermal = .critical
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertFalse(h.engine.healthIssues.contains(.thermalStopped(.critical)))
+            ctx.assertTrue(h.engine.healthIssues.contains(where: {
+                if case .safetyRestoreFailed(reason: .thermalCritical, _) = $0 { return true }
+                return false
+            }))
+            let msg = h.engine.lastStatusMessage ?? ""
+            ctx.assertTrue(msg.contains("NOT been restored"))
+            ctx.assertTrue(msg.contains("Open the lid"))
+            ctx.assertTrue(msg.contains(KeepWorkingConstants.manualRestoreCommand))
+            ctx.assertFalse(msg.contains("restored and verified"))
+            ctx.assertEqual(h.notifs.entries.count, 1)
+            ctx.assertTrue(h.notifs.entries[0].body.contains("NOT been restored"))
+        }
+
+        // Case B: Sustained serious thermal with fake write failure (ZH) — MUST NOT claim safely exited!
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .zhHans, seriousThermalDebounceSeconds: 30))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.nextDisableResult = .failed(exitCode: 2, message: "write failed")
+            h.metrics.thermal = .serious
+            h.engine.poll()
+            h.clock.advance(seconds: 30)
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertFalse(h.engine.healthIssues.contains(.thermalStopped(.serious)))
+            ctx.assertTrue(h.engine.healthIssues.contains(where: {
+                if case .safetyRestoreFailed(reason: .thermalSerious, _) = $0 { return true }
+                return false
+            }))
+            let msg = h.engine.lastStatusMessage ?? ""
+            ctx.assertTrue(msg.contains("尚未恢复正常休眠"))
+            ctx.assertTrue(msg.contains("打开盖子"))
+            ctx.assertTrue(msg.contains("停止高负载"))
+            ctx.assertTrue(msg.contains(KeepWorkingConstants.manualRestoreCommand))
+            ctx.assertFalse(msg.contains("已安全退出"))
+        }
+
+        // Case C: Critical thermal with grant revoked — distinct grant-revoked message & immediate retry halt
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .zhHans))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.nextDisableResult = .grantMissing
+            h.metrics.thermal = .critical
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertFalse(h.engine.isDisableRetryActive)
+            ctx.assertTrue(h.engine.isAutoDisableHalted)
+            ctx.assertTrue(h.engine.healthIssues.contains(.grantRevoked))
+            ctx.assertFalse(h.engine.healthIssues.contains(.thermalStopped(.critical)))
+            let msg = h.engine.lastStatusMessage ?? ""
+            ctx.assertTrue(msg.contains("免密授权已失效"))
+            ctx.assertTrue(msg.contains("尚未恢复正常休眠"))
+            ctx.assertTrue(msg.contains("打开盖子"))
+
+            // Subsequent polls & thermal callbacks must NOT fire further automatic writes or duplicate notifications
+            h.clock.advance(seconds: 60)
+            h.engine.poll()
+            h.engine.handleThermalStateChanged(.critical)
+            ctx.assertEqual(h.power.disableCalls, 1)
+            ctx.assertEqual(h.notifs.entries.count, 1)
+        }
+    }
+
+    static func testWriteOkButReadbackStillOnOrUnknownNeverClaimsRestoredAndRecoversOnReadback(_ ctx: TestAssertionContext) {
+        // Case A: Write OK but readback stays .enabled -> fails honestly, then recovers on bounded retry #1
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .en, maxRetryAttempts: 3, retryBaseBackoffSeconds: 5))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.autoReflectWrites = false
+            h.power.nextDisableResult = .ok
+            h.metrics.thermal = .critical
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertFalse(h.engine.healthIssues.contains(.thermalStopped(.critical)))
+            ctx.assertTrue(h.engine.healthIssues.contains(.stateMismatch(expectedOn: false, observed: .enabled)))
+            ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("NOT been restored"))
+            ctx.assertTrue(h.engine.isDisableRetryActive)
+
+            // Retry #1 now reflects OFF cleanly -> recovery message + failure issues cleared!
+            h.power.autoReflectWrites = true
+            h.clock.advance(seconds: 5)
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .off)
+            ctx.assertFalse(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertFalse(h.engine.isDisableRetryActive)
+            ctx.assertTrue(h.engine.healthIssues.contains(.thermalStopped(.critical)))
+            ctx.assertFalse(h.engine.healthIssues.contains(where: {
+                if case .safetyRestoreFailed = $0 { return true }
+                return false
+            }))
+            ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("Recovery confirmed"))
+        }
+
+        // Case B: Write OK but readback is .parseError (unknown) -> NEVER claims restored!
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .zhHans))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.autoReflectWrites = false
+            h.power.nextDisableResult = .ok
+            h.power.readResult = .parseError("garbled pmset")
+            h.engine.handleThermalStateChanged(.critical)
+
+            ctx.assertTrue(h.engine.observedState.isUnknown)
+            ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertFalse(h.engine.healthIssues.contains(.thermalStopped(.critical)))
+            ctx.assertTrue(h.engine.healthIssues.contains(where: {
+                if case .safetyRestoreFailed(reason: .thermalCritical, _) = $0 { return true }
+                return false
+            }))
+            ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("尚未恢复正常休眠"))
+        }
+    }
+
+    static func testOtherSafetyDisableFailuresBatteryFloorAndUnplugNeverClaimRestored(_ ctx: TestAssertionContext) {
+        // Case A: Battery floor disable fails (write OK but readback still ON, ZH)
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(
+                language: .zhHans,
+                batteryFloorPercent: 20,
+                unplugPolicy: .continueOnBattery
+            ))
+            h.metrics.battery = BatterySnapshot(
+                powerSource: .batteryPower,
+                presence: .present(percent: 30, chargeState: .discharging)
+            )
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.autoReflectWrites = false
+            h.power.nextDisableResult = .ok
+            h.metrics.battery = BatterySnapshot(
+                powerSource: .batteryPower,
+                presence: .present(percent: 20, chargeState: .discharging)
+            )
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertTrue(h.engine.healthIssues.contains(where: {
+                if case .safetyRestoreFailed(reason: .batteryFloor, _) = $0 { return true }
+                return false
+            }))
+            let msg = h.engine.lastStatusMessage ?? ""
+            ctx.assertTrue(msg.contains("尚未恢复正常休眠"))
+            ctx.assertTrue(msg.contains("打开盖子"))
+            ctx.assertFalse(msg.contains("已自动关闭保持唤醒"))
+        }
+
+        // Case B: Unplug .restoreSleep fails (write failed, EN)
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .en, unplugPolicy: .restoreSleep))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+            h.power.nextDisableResult = .failed(exitCode: 1, message: "sudo error")
+            h.metrics.battery = BatterySnapshot(
+                powerSource: .batteryPower,
+                presence: .present(percent: 80, chargeState: .discharging)
+            )
+            h.engine.poll()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertTrue(h.engine.healthIssues.contains(where: {
+                if case .safetyRestoreFailed(reason: .unpluggedRestoreSleep, _) = $0 { return true }
+                return false
+            }))
+            let msg = h.engine.lastStatusMessage ?? ""
+            ctx.assertTrue(msg.contains("NOT been restored"))
+            ctx.assertTrue(msg.contains(KeepWorkingConstants.manualRestoreCommand))
+            ctx.assertFalse(msg.contains("Restored normal sleep per power mode"))
+        }
+    }
+
+    static func testContinuousThermalFailureEnforcesFiniteRetriesNoOverwriteNoSpamAndAllowsManualRecovery(_ ctx: TestAssertionContext) {
+        let h = makeHarness(settings: KeepWorkingSettings(
+            language: .en,
+            maxRetryAttempts: 3,
+            retryBaseBackoffSeconds: 5,
+            anomalyNotificationCooldownSeconds: 300
+        ))
+        h.engine.handleLaunch()
+        ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+
+        h.power.nextDisableResult = .failed(exitCode: 1, message: "persistent failure")
+        h.metrics.thermal = .critical
+        h.engine.poll()
+        ctx.assertEqual(h.power.disableCalls, 1)
+        ctx.assertEqual(h.notifs.entries.count, 1)
+
+        // Repeated polls and thermal state changes inside backoff MUST NOT trigger extra writes or notification spam
+        h.clock.advance(seconds: 2)
+        h.engine.poll()
+        h.engine.handleThermalStateChanged(.serious)
+        h.engine.handleThermalStateChanged(.critical)
+        ctx.assertEqual(h.power.disableCalls, 1)
+        ctx.assertEqual(h.notifs.entries.count, 1)
+
+        // Exhaust all 3 bounded retries (5s, 10s, 20s)
+        h.clock.advance(seconds: 4)
+        h.engine.poll()
+        ctx.assertEqual(h.power.disableCalls, 2)
+        ctx.assertEqual(h.engine.disableRetryCount, 1)
+
+        h.clock.advance(seconds: 11)
+        h.engine.poll()
+        ctx.assertEqual(h.power.disableCalls, 3)
+        ctx.assertEqual(h.engine.disableRetryCount, 2)
+
+        h.clock.advance(seconds: 21)
+        h.engine.poll()
+        ctx.assertEqual(h.power.disableCalls, 4)
+        ctx.assertEqual(h.engine.disableRetryCount, 3)
+        ctx.assertFalse(h.engine.isDisableRetryActive)
+        ctx.assertTrue(h.engine.isAutoDisableHalted)
+
+        let haltedStatus = h.engine.lastStatusMessage ?? ""
+        ctx.assertTrue(haltedStatus.contains("NOT been restored"))
+
+        // Further polls & thermal events over a long window MUST NOT restart automatic writes, overwrite error, or spam
+        h.clock.advance(seconds: 60)
+        h.engine.poll()
+        h.engine.handleThermalStateChanged(.critical)
+        h.clock.advance(seconds: 600)
+        h.engine.poll()
+        ctx.assertEqual(h.power.disableCalls, 4)
+        ctx.assertEqual(h.engine.lastStatusMessage, haltedStatus)
+        ctx.assertEqual(h.notifs.entries.count, 1)
+        ctx.assertTrue(h.engine.healthIssues.contains(where: {
+            if case .safetyRestoreFailed(reason: .thermalCritical, _) = $0 { return true }
+            return false
+        }))
+
+        // Case 1: Live readback later shows OFF (e.g., user ran manual pmset command) -> recovers cleanly!
+        h.power.readResult = .disabled
+        h.engine.poll()
+        ctx.assertEqual(h.engine.observedState, .off)
+        ctx.assertFalse(h.engine.isAutoDisableHalted)
+        ctx.assertFalse(h.engine.sessionState.appManagedSleepDisabled)
+        ctx.assertTrue(h.engine.healthIssues.contains(.thermalStopped(.critical)))
+        ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("Recovery confirmed"))
+
+        // Case 2: Explicit manual user OFF toggle can also recover cleanly after halt
+        let h2 = makeHarness(settings: KeepWorkingSettings(language: .zhHans, maxRetryAttempts: 1, retryBaseBackoffSeconds: 5))
+        h2.engine.handleLaunch()
+        ctx.assertEqual(h2.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+        h2.power.nextDisableResult = .failed(exitCode: 1, message: "temp fail")
+        h2.metrics.thermal = .critical
+        h2.engine.poll()
+        h2.clock.advance(seconds: 6)
+        h2.engine.poll()
+        ctx.assertTrue(h2.engine.isAutoDisableHalted)
+        ctx.assertEqual(h2.power.disableCalls, 2)
+
+        h2.power.nextDisableResult = .ok
+        ctx.assertEqual(h2.engine.userToggle(wantOn: false), .succeeded(isOn: false))
+        ctx.assertEqual(h2.engine.observedState, .off)
+        ctx.assertFalse(h2.engine.isAutoDisableHalted)
+        ctx.assertTrue((h2.engine.lastStatusMessage ?? "").contains("恢复确认"))
+    }
+
+    static func testUnknownReadbackWhileAppManagedStillTriggersSafetyGuards(_ ctx: TestAssertionContext) {
+        let h = makeHarness(settings: KeepWorkingSettings(language: .en))
+        h.engine.handleLaunch()
+        ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+        h.engine.selectTimerPreset(.minutes30)
+
+        // pmset -g read fails while KeepWorking owns SleepDisabled = 1
+        h.power.readResult = .commandFailed(exitCode: 1, stderr: "pmset read error")
+        h.engine.poll()
+        ctx.assertTrue(h.engine.observedState.isUnknown)
+        ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+        ctx.assertNotNil(h.engine.remainingTimerSeconds())
+
+        // Thermal critical arrives while readback is STILL unknown -> safety guard MUST NOT silently skip!
+        h.power.autoReflectWrites = false
+        h.power.nextDisableResult = .ok
+        h.metrics.thermal = .critical
+        h.engine.poll()
+
+        ctx.assertEqual(h.power.disableCalls, 1)
+        ctx.assertTrue(h.engine.observedState.isUnknown)
+        ctx.assertTrue(h.engine.sessionState.appManagedSleepDisabled)
+        ctx.assertTrue(h.engine.isDisableRetryActive)
+        ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("NOT been restored"))
+
+        // Readback subsequently confirms OFF -> completes verified recovery cleanly
+        h.power.readResult = .disabled
+        h.engine.poll()
+        ctx.assertEqual(h.engine.observedState, .off)
+        ctx.assertFalse(h.engine.sessionState.appManagedSleepDisabled)
+        ctx.assertFalse(h.engine.isDisableRetryActive)
+        ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("Recovery confirmed"))
+    }
+
+    static func testExternalOnOwnershipConflictRefusesClaimAndNeverModifiesOtherToolsSwitch(_ ctx: TestAssertionContext) {
+        // Case A: Pre-existing external ON (e.g., Sleepless / AiShortVideo)
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .zhHans, unplugPolicy: .restoreSleep))
+            h.power.readResult = .enabled
+            h.engine.handleLaunch()
+
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertFalse(h.engine.snapshot.isAppManagingSleep)
+            ctx.assertEqual(h.engine.snapshot.glyph, .warning)
+            ctx.assertTrue(h.engine.healthIssues.contains(.externalStatePreexisting))
+
+            // Must NOT mistake external ON as KeepWorking enable success
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .blockedByExternalOwnership)
+            ctx.assertEqual(h.power.enableCalls, 0)
+            ctx.assertFalse(h.engine.sessionState.appManagedSleepDisabled)
+            ctx.assertFalse(h.engine.sessionState.lastExplicitEnableIntent)
+
+            // Must NOT silently turn off another tool's switch
+            ctx.assertEqual(h.engine.userToggle(wantOn: false), .blockedByExternalOwnership)
+            ctx.assertEqual(h.power.disableCalls, 0)
+
+            // Safety guards (unplug, low battery, critical thermal) MUST NOT alter another tool's switch
+            h.metrics.battery = BatterySnapshot(
+                powerSource: .batteryPower,
+                presence: .present(percent: 10, chargeState: .discharging)
+            )
+            h.metrics.thermal = .critical
+            h.engine.poll()
+            h.engine.handleThermalStateChanged(.critical)
+            ctx.assertEqual(h.power.disableCalls, 0)
+            ctx.assertEqual(h.power.readResult, .enabled)
+            ctx.assertTrue((h.engine.lastStatusMessage ?? "").contains("其他程序"))
+        }
+
+        // Case B: Mid-session external ON while KeepWorking is OFF, then external tool turns OFF cleanly
+        do {
+            let h = makeHarness(settings: KeepWorkingSettings(language: .en))
+            h.engine.handleLaunch()
+            ctx.assertEqual(h.engine.observedState, .off)
+
+            // Another tool flips SleepDisabled = 1 mid-session
+            h.power.readResult = .enabled
+            h.engine.poll()
+            ctx.assertEqual(h.engine.observedState, .on)
+            ctx.assertFalse(h.engine.snapshot.isAppManagingSleep)
+            ctx.assertTrue(h.engine.healthIssues.contains(.externalStatePreexisting))
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .blockedByExternalOwnership)
+            ctx.assertEqual(h.power.enableCalls, 0)
+
+            // Other tool releases SleepDisabled = 0 -> conflict clears and KeepWorking can take clean ownership
+            h.power.readResult = .disabled
+            h.engine.poll()
+            ctx.assertFalse(h.engine.healthIssues.contains(.externalStatePreexisting))
+            ctx.assertEqual(h.engine.userToggle(wantOn: true), .succeeded(isOn: true))
+            ctx.assertEqual(h.power.enableCalls, 1)
+            ctx.assertTrue(h.engine.snapshot.isAppManagingSleep)
+        }
     }
 }

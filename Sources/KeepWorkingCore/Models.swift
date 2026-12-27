@@ -350,6 +350,7 @@ public enum HealthIssue: Equatable, Sendable {
     case lowFloorWarning(percent: Int)
     case thermalSeriousPending
     case thermalStopped(ThermalLevel)
+    case safetyRestoreFailed(reason: SafetyStopReason, detail: String)
     case timerExpiryRestoreFailed(String)
     case leftoverRecovered
     case leftoverRecoveryFailed(String)
@@ -495,6 +496,7 @@ public enum UserToggleOutcome: Equatable, Sendable {
     case succeeded(isOn: Bool)
     case needsGrantSetup
     case blockedBySafety(reason: SafetyStopReason)
+    case blockedByExternalOwnership
     case failed(reason: String)
 }
 

@@ -1,5 +1,5 @@
 // KeepWorkingCoreTests.swift — XCTest adapter for full Xcode / `swift test` CI.
-// Delegates all 18 test cases 1-for-1 to KeepWorkingCoreTestSuite (shared with the
+// Delegates all 24 test cases 1-for-1 to KeepWorkingCoreTestSuite (shared with the
 // standalone CLT runner in Tests/KeepWorkingCoreCLIRunner/main.swift).
 // Never invokes real pmset, sudo, osascript, network sockets, or system settings.
 
@@ -19,7 +19,7 @@ final class KeepWorkingCoreTests: XCTestCase {
     }
 
     func testAllCasesCountMatchesSuite() {
-        XCTAssertEqual(KeepWorkingCoreTestSuite.allCases.count, 18)
+        XCTAssertEqual(KeepWorkingCoreTestSuite.allCases.count, 24)
     }
 
     func testParseSleepDisabledDistinguishesOnOffAbsentParseAndCommandErrors() {
@@ -92,5 +92,29 @@ final class KeepWorkingCoreTests: XCTestCase {
 
     func testBilingualLocalizationAndExplicitSleeplessMigration() {
         execute(KeepWorkingCoreTestSuite.testBilingualLocalizationAndExplicitSleeplessMigration)
+    }
+
+    func testThermalCriticalAndSeriousWriteFailureAndGrantRevokedShowHonestFailureWithoutClaimingStopped() {
+        execute(KeepWorkingCoreTestSuite.testThermalCriticalAndSeriousWriteFailureAndGrantRevokedShowHonestFailureWithoutClaimingStopped)
+    }
+
+    func testWriteOkButReadbackStillOnOrUnknownNeverClaimsRestoredAndRecoversOnReadback() {
+        execute(KeepWorkingCoreTestSuite.testWriteOkButReadbackStillOnOrUnknownNeverClaimsRestoredAndRecoversOnReadback)
+    }
+
+    func testOtherSafetyDisableFailuresBatteryFloorAndUnplugNeverClaimRestored() {
+        execute(KeepWorkingCoreTestSuite.testOtherSafetyDisableFailuresBatteryFloorAndUnplugNeverClaimRestored)
+    }
+
+    func testContinuousThermalFailureEnforcesFiniteRetriesNoOverwriteNoSpamAndAllowsManualRecovery() {
+        execute(KeepWorkingCoreTestSuite.testContinuousThermalFailureEnforcesFiniteRetriesNoOverwriteNoSpamAndAllowsManualRecovery)
+    }
+
+    func testUnknownReadbackWhileAppManagedStillTriggersSafetyGuards() {
+        execute(KeepWorkingCoreTestSuite.testUnknownReadbackWhileAppManagedStillTriggersSafetyGuards)
+    }
+
+    func testExternalOnOwnershipConflictRefusesClaimAndNeverModifiesOtherToolsSwitch() {
+        execute(KeepWorkingCoreTestSuite.testExternalOnOwnershipConflictRefusesClaimAndNeverModifiesOtherToolsSwitch)
     }
 }

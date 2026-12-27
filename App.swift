@@ -1073,7 +1073,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keepAwakeTimer?.invalidate()
         keepAwakeTimer = nil
 
-        guard engine.observedState.isOn, let remaining = engine.remainingTimerSeconds() else {
+        guard let remaining = engine.remainingTimerSeconds() else {
             countdownTicker?.invalidate()
             countdownTicker = nil
             updateCountdownLabel()
@@ -1180,11 +1180,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .off:
             captionLabel?.stringValue = L10n.captionOff(lang)
         case .on:
-            captionLabel?.stringValue = L10n.captionOn(
-                floorPercent: snap.settings.batteryFloorPercent,
-                policy: snap.settings.unplugPolicy,
-                lang: lang
-            )
+            if snap.isAppManagingSleep {
+                captionLabel?.stringValue = L10n.captionOn(
+                    floorPercent: snap.settings.batteryFloorPercent,
+                    policy: snap.settings.unplugPolicy,
+                    lang: lang
+                )
+            } else {
+                captionLabel?.stringValue = L10n.captionExternalOn(lang)
+            }
         case .unknown(let reason):
             captionLabel?.stringValue = L10n.captionUnknown(reason: reason, lang: lang)
         }

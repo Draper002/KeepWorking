@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-clt.sh — compile and run all 18 KeepWorkingCore pure-Swift unit tests using ONLY
+# test-clt.sh — compile and run all 24 KeepWorkingCore pure-Swift unit tests using ONLY
 # Apple Command Line Tools (`swiftc`), with ZERO Xcode and ZERO XCTest dependency.
 #
 # Safety guarantees:

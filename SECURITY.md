@@ -47,9 +47,21 @@ Guarantees:
   app (`LSUIElement` / LaunchAgent). Optional login auto-restore is **OFF by default**,
   only runs after user login, and refuses to enable if thermal, battery, timer, or grant
   checks fail.
-- **Coexistence with Sleepless.** KeepWorking **never** modifies, expands, or deletes an
-  existing `/etc/sudoers.d/sleepless-disablesleep`, `/Applications/Sleepless.app`, or
-  `com.aboudjem.Sleepless` preferences.
+- **Coexistence & shared `disablesleep` ownership:** KeepWorking **never** modifies,
+  expands, or deletes an existing `/etc/sudoers.d/sleepless-disablesleep`,
+  `/Applications/Sleepless.app`, or `com.aboudjem.Sleepless` preferences. Because
+  `pmset disablesleep` is a single machine-wide kernel flag shared with other tools
+  (such as Sleepless or AiShortVideo), KeepWorking refuses to claim or overwrite an
+  externally enabled `SleepDisabled = 1` and surfaces an explicit conflict warning until
+  the other tool releases it to the OFF baseline.
+- **Honest failure reporting & bounded retries:** KeepWorking only reports that normal
+  sleep was restored when live `pmset -g` readback confirms `0`/absent. On write failure,
+  grant revocation, or ON/unknown readback during thermal/battery/unplug/timer guards, it
+  displays an urgent bilingual warning telling the user that sleep has **not** been
+  restored (open the lid, stop heavy load, check grant or run
+  `sudo /usr/bin/pmset -a disablesleep 0`), uses bounded exponential backoff retries (no
+  infinite write loops), and keeps safety guards active even if readback turns unknown
+  while KeepWorking is managing sleep.
 
 ## Privacy of opt-in local monitors
 

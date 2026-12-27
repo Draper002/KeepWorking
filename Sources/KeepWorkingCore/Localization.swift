@@ -48,6 +48,12 @@ public enum L10n {
             : "State unknown (pmset read failed): \(reason). Do not assume on or off."
     }
 
+    public static func captionExternalOn(_ lang: ResolvedLanguage) -> String {
+        lang == .zhHans
+            ? "检测到其他程序（如 Sleepless / AiShortVideo 或手动 pmset）已开启防休眠，非 KeepWorking 管理；为避免冲突不会自动修改他人开关。"
+            : "Sleep prevention is already ON via another tool (e.g., Sleepless / AiShortVideo / manual pmset). KeepWorking is not managing it and will not modify it automatically."
+    }
+
     public static func tooltipOff(_ lang: ResolvedLanguage) -> String {
         lang == .zhHans ? "KeepWorking：已关闭，正常休眠。" : "KeepWorking: off. Sleeps normally."
     }
@@ -286,8 +292,8 @@ public enum L10n {
 
     public static func notifyTimerExpireFailed(_ lang: ResolvedLanguage) -> String {
         lang == .zhHans
-            ? "定时已到期，但恢复休眠失败！请手动执行：\(KeepWorkingConstants.manualRestoreCommand)"
-            : "Timer expired, but restoring sleep failed! Run: \(KeepWorkingConstants.manualRestoreCommand)"
+            ? "警告：定时已到期，但尚未恢复正常休眠！请打开盖子、停止高负载任务，检查授权或手动执行：\(KeepWorkingConstants.manualRestoreCommand)"
+            : "WARNING: Timer expired, but normal sleep has NOT been restored! Open the lid, stop heavy workloads, check your grant, or run: \(KeepWorkingConstants.manualRestoreCommand)"
     }
 
     public static func notifyBatteryFloor(percent: Int, floor: Int, lang: ResolvedLanguage) -> String {
@@ -328,8 +334,71 @@ public enum L10n {
             levelWord = lang == .zhHans ? "持续严重过热预警（serious）" : "sustained serious thermal pressure"
         }
         return lang == .zhHans
-            ? "检测到\(levelWord)，已安全退出防休眠且不会自动重启。请保持散热通风。"
-            : "Detected \(levelWord). KeepWorking turned off safely and will not auto-restart."
+            ? "检测到\(levelWord)，已安全退出防休眠并确认恢复正常休眠（不会自动重启）。请保持散热通风。"
+            : "Detected \(levelWord). Normal sleep restored and verified; KeepWorking will not auto-restart."
+    }
+
+    public static func safetyTriggerName(_ reason: SafetyStopReason?, lang: ResolvedLanguage) -> String {
+        guard let reason = reason else {
+            return lang == .zhHans ? "定时到期" : "timer expiry"
+        }
+        switch reason {
+        case .thermalCritical:
+            return lang == .zhHans ? "临界过热（critical）" : "critical thermal pressure"
+        case .thermalSerious:
+            return lang == .zhHans ? "持续严重过热预警（serious）" : "sustained serious thermal pressure"
+        case .batteryFloor:
+            return lang == .zhHans ? "低电量硬底线" : "hard battery floor"
+        case .unknownBattery:
+            return lang == .zhHans ? "电池电量未知" : "unknown battery level"
+        case .lowPowerMode:
+            return lang == .zhHans ? "低耗电模式" : "Low Power Mode"
+        case .unpluggedRestoreSleep:
+            return lang == .zhHans ? "拔掉外接电源" : "AC power unplugged"
+        }
+    }
+
+    public static func notifyThermalRestoreFailed(level: ThermalLevel, detail: String, lang: ResolvedLanguage) -> String {
+        let reason: SafetyStopReason = (level == .critical) ? .thermalCritical : .thermalSerious
+        return notifySafetyRestoreFailed(reason: reason, detail: detail, lang: lang)
+    }
+
+    public static func notifySafetyRestoreFailed(reason: SafetyStopReason, detail: String, lang: ResolvedLanguage) -> String {
+        let trigger = safetyTriggerName(reason, lang: lang)
+        if lang == .zhHans {
+            return "警告：触发\(trigger)保护，但尚未恢复正常休眠（\(detail)）！请立即打开盖子、停止高负载任务，检查免密授权或手动执行：\(KeepWorkingConstants.manualRestoreCommand)"
+        }
+        return "WARNING: \(trigger) guard triggered, but normal sleep has NOT been restored (\(detail))! Open the lid, stop heavy workloads, check your pmset grant, or run: \(KeepWorkingConstants.manualRestoreCommand)"
+    }
+
+    public static func notifySafetyRestoreGrantRevoked(reason: SafetyStopReason?, lang: ResolvedLanguage) -> String {
+        let trigger = safetyTriggerName(reason, lang: lang)
+        if lang == .zhHans {
+            return "紧急警告：触发\(trigger)保护，但 pmset 免密授权已失效，尚未恢复正常休眠！请立即打开盖子、停止高负载任务，并手动执行：\(KeepWorkingConstants.manualRestoreCommand)"
+        }
+        return "URGENT: \(trigger) guard triggered, but the pmset grant was revoked — normal sleep has NOT been restored! Open the lid, stop heavy workloads, and run: \(KeepWorkingConstants.manualRestoreCommand)"
+    }
+
+    public static func notifySafetyRestoreRecovered(reason: SafetyStopReason?, lang: ResolvedLanguage) -> String {
+        let trigger = safetyTriggerName(reason, lang: lang)
+        if lang == .zhHans {
+            return "恢复确认：此前因\(trigger)保护未能立即关闭的防休眠现已回读确认为关闭，系统正常休眠已恢复。"
+        }
+        return "Recovery confirmed: after earlier \(trigger) restore failure, readback now confirms normal sleep is restored."
+    }
+
+    public static func notifyExternalOwnershipConflict(_ lang: ResolvedLanguage) -> String {
+        if lang == .zhHans {
+            return "检测到机级 SleepDisabled 已被其他程序（如 Sleepless / AiShortVideo 或手动 pmset）开启，KeepWorking 未接管也不会擅自更改他人开关。请先停止其他防休眠工具并确认基线为关闭后再启用 KeepWorking。"
+        }
+        return "Machine-wide SleepDisabled is already ON via another tool (e.g., Sleepless, AiShortVideo, or manual pmset). KeepWorking will not claim or alter another tool's switch. Isolate other keep-awake tools and verify an OFF baseline first."
+    }
+
+    public static func notifyExternalThermalWarning(_ lang: ResolvedLanguage) -> String {
+        if lang == .zhHans {
+            return "警告：检测到临界过热，但当前防休眠由其他程序开启（非 KeepWorking 管理），KeepWorking 未擅自修改他人开关。请立即打开盖子、停止高负载并关闭对应防休眠工具，或手动执行：\(KeepWorkingConstants.manualRestoreCommand)"
+        }
+        return "WARNING: Critical thermal pressure detected while sleep prevention is owned by another tool. KeepWorking did not alter another tool's switch — open the lid, stop heavy workloads, disable that tool, or run: \(KeepWorkingConstants.manualRestoreCommand)"
     }
 
     public static func notifyGrantMissing(_ lang: ResolvedLanguage) -> String {

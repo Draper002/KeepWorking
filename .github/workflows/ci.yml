@@ -34,7 +34,7 @@ jobs:
       - name: Run standalone CLT pure-Swift test runner (no Xcode/XCTest)
         run: |
           set -euo pipefail
-          # Runs all 18 pure-Swift state-machine tests in an isolated temp dir using
+          # Runs all 24 pure-Swift state-machine tests in an isolated temp dir using
           # swiftc -warnings-as-errors only. Zero calls to real pmset, sudo, or host state.
           bash ./test-clt.sh
 

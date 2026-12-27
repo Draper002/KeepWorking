@@ -61,13 +61,24 @@ bash ./test-clt.sh
 swift test
 ```
 
-## Coexistence & Migration from Sleepless
+## Coexistence, Shared `disablesleep` Ownership & Migration from Sleepless
 
-KeepWorking is designed to live side-by-side with upstream [Sleepless](https://github.com/Aboudjem/Sleepless):
+KeepWorking is designed to live side-by-side with upstream [Sleepless](https://github.com/Aboudjem/Sleepless) and other sleep-management tools (such as **AiShortVideo**):
 
 - **Separate identity:** `KeepWorking.app`, bundle ID `com.draper002.KeepWorking`, LaunchAgent `com.draper002.KeepWorking.plist`, and sudoers file `/etc/sudoers.d/keepworking-disablesleep`.
 - **Non-destructive:** `./install.sh`, `./grant.sh`, and `./uninstall.sh` **never** replace, modify, expand, or delete `/Applications/Sleepless.app`, `com.aboudjem.Sleepless`, or `/etc/sudoers.d/sleepless-disablesleep`.
+- **Machine-wide `SleepDisabled` ownership coordination:** `pmset disablesleep` is a single host-wide kernel flag shared across the entire Mac. If another tool (e.g., Sleepless, AiShortVideo, or manual `pmset`) already enabled `SleepDisabled = 1`, KeepWorking **will not** mistake that external ON state for its own success, **will not** silently alter another tool's switch, and will display a clear conflict warning until the other tool releases it.
 - **Opt-in settings import:** KeepWorking never reads other software's preferences silently. If you want to import your previous Sleepless battery floor (including a custom 5% value, with a safety notice), click **Import Sleepless Settings…** inside the KeepWorking popover and confirm.
+
+## Safe Real-Mac Lid-Closed Acceptance Guide
+
+When verifying KeepWorking on a real Apple Silicon Mac (e.g., MacBook Air M5), follow this safe, non-destructive checklist:
+
+1. **Ensure no critical jobs will be affected** before toggling sleep settings or closing the lid.
+2. **Isolate other keep-awake tools first:** stop/disable Sleepless, AiShortVideo, or any other `pmset disablesleep` utility so only one controller owns the host flag.
+3. **Verify the OFF baseline:** run `pmset -g | grep -i SleepDisabled` and confirm it reads `0` (or is absent).
+4. **Ventilated desk, harmless heartbeat only:** place the Mac on an open, well-ventilated desk (never inside a bag/sleeve and do **not** run artificial thermal stress tests). Enable KeepWorking, close the lid, and run a harmless 10–15 minute timestamp heartbeat (e.g., appending `date` to a temporary log every 60 seconds).
+5. **Verify post-exit baseline readback:** open the lid, quit KeepWorking normally, and confirm `pmset -g | grep -i SleepDisabled` returns to the OFF baseline (`0` or absent).
 
 ## Safe Recovery After a Crash or Force-Kill (`kill -9`)
 

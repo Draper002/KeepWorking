@@ -33,17 +33,33 @@ public final class KeepWorkingEngine {
     public private(set) var lastStatusMessage: String?
 
     // Safety & retry bookkeeping
+    private struct PendingDisableContext {
+        let retryKey: String
+        let safetyReason: SafetyStopReason?
+        let thermalLevel: ThermalLevel?
+    }
+
     private var previousPowerSource: PowerSourceKind?
     private var seriousThermalSince: Date?
     private var consecutiveUnknownBatteryReads: Int = 0
     private var savedManualTimerDeadline: Date?
     public private(set) var disableRetryCount: Int = 0
     private var nextAllowedDisableRetryAt: Date?
-    private var pendingDisableReason: String?
+    private var activeDisableRetry: PendingDisableContext?
+    private var exhaustedDisableContext: PendingDisableContext?
+    private var disableRetryExhaustedOrHalted: Bool = false
     private var grantRevokedHalted: Bool = false
 
     public var isDisableRetryActive: Bool {
-        pendingDisableReason != nil
+        activeDisableRetry != nil
+    }
+
+    public var isAutoDisableHalted: Bool {
+        disableRetryExhaustedOrHalted
+    }
+
+    private var shouldEnforceSafetyGuards: Bool {
+        sessionState.appManagedSleepDisabled && (observedState.isOn || observedState.isUnknown)
     }
 
     // Notification deduplication & throttling
@@ -155,6 +171,7 @@ public final class KeepWorkingEngine {
         if readResult.isKnownOn && !sessionState.appManagedSleepDisabled {
             sessionState.priorExternalSleepDisabled = true
             addIssue(.externalStatePreexisting)
+            lastStatusMessage = L10n.notifyExternalOwnershipConflict(resolvedLanguage)
         }
 
         sessionState.lastSessionBootID = currentBoot
@@ -200,6 +217,7 @@ public final class KeepWorkingEngine {
             store.saveSessionState(sessionState)
             if writeResult == .grantMissing {
                 grantRevokedHalted = true
+                disableRetryExhaustedOrHalted = true
                 addIssue(.grantRevoked)
             }
             addIssue(.leftoverRecoveryFailed(describeCommandFailure(writeResult, verify: verify)))
@@ -381,7 +399,17 @@ public final class KeepWorkingEngine {
                 return .blockedBySafety(reason: .unknownBattery)
             }
 
-            let priorWasExternalOn = beforeRead.isKnownOn && !sessionState.appManagedSleepDisabled
+            // Refuse to claim or overwrite an externally owned SleepDisabled = 1 (e.g. Sleepless / AiShortVideo).
+            if beforeRead.isKnownOn && !sessionState.appManagedSleepDisabled {
+                sessionState.priorExternalSleepDisabled = true
+                store.saveSessionState(sessionState)
+                addIssue(.externalStatePreexisting)
+                let msg = L10n.notifyExternalOwnershipConflict(lang)
+                lastStatusMessage = msg
+                sendThrottledNotification(key: "external-ownership-conflict", body: msg)
+                return .blockedByExternalOwnership
+            }
+
             let writeResult = powerManager.setDisableSleep(true)
             switch writeResult {
             case .grantMissing:
@@ -415,19 +443,22 @@ public final class KeepWorkingEngine {
 
             // Succeeded and verified ON!
             clearTransientFailureIssues()
+            removeIssue(matching: {
+                switch $0 {
+                case .externalStatePreexisting, .thermalStopped: return true
+                default: return false
+                }
+            })
             grantRevokedHalted = false
+            disableRetryExhaustedOrHalted = false
             disableRetryCount = 0
             nextAllowedDisableRetryAt = nil
-            pendingDisableReason = nil
+            activeDisableRetry = nil
+            exhaustedDisableContext = nil
             userForcedOn = true
 
-            if !priorWasExternalOn {
-                sessionState.priorExternalSleepDisabled = false
-                sessionState.appManagedSleepDisabled = true
-            } else {
-                sessionState.priorExternalSleepDisabled = true
-                sessionState.appManagedSleepDisabled = false
-            }
+            sessionState.priorExternalSleepDisabled = false
+            sessionState.appManagedSleepDisabled = true
             sessionState.lastExplicitEnableIntent = true
             sessionState.lastIntentSource = .userEnabled
             sessionState.lastSessionBootID = metrics.bootSessionID()
@@ -452,7 +483,18 @@ public final class KeepWorkingEngine {
             refreshFloorWarningIssue()
             return .succeeded(isOn: true)
         } else {
-            // User explicitly turns OFF.
+            // Do NOT silently clobber another tool's SleepDisabled = 1 when KeepWorking never owned it.
+            if beforeRead.isKnownOn && !sessionState.appManagedSleepDisabled {
+                sessionState.priorExternalSleepDisabled = true
+                store.saveSessionState(sessionState)
+                addIssue(.externalStatePreexisting)
+                let msg = L10n.notifyExternalOwnershipConflict(lang)
+                lastStatusMessage = msg
+                sendThrottledNotification(key: "external-ownership-conflict", body: msg)
+                return .blockedByExternalOwnership
+            }
+
+            // User explicitly turns OFF (also acts as explicit manual recovery after halted retries).
             userForcedOn = false
             clearTimer(resetPreset: false)
             sessionState.lastExplicitEnableIntent = false
@@ -465,20 +507,34 @@ public final class KeepWorkingEngine {
             updateObservedState(from: verify)
 
             if writeResult == .ok && verify.isKnownOff {
+                let recoveringContext = activeDisableRetry ?? exhaustedDisableContext
                 sessionState.appManagedSleepDisabled = false
                 sessionState.priorExternalSleepDisabled = nil
                 store.saveSessionState(sessionState)
                 clearTransientFailureIssues()
+                grantRevokedHalted = false
+                disableRetryExhaustedOrHalted = false
                 disableRetryCount = 0
                 nextAllowedDisableRetryAt = nil
-                pendingDisableReason = nil
-                lastStatusMessage = nil
+                activeDisableRetry = nil
+                exhaustedDisableContext = nil
+                if let ctx = recoveringContext {
+                    if let level = ctx.thermalLevel {
+                        addIssue(.thermalStopped(level))
+                    }
+                    lastStatusMessage = L10n.notifySafetyRestoreRecovered(reason: ctx.safetyReason, lang: lang)
+                } else {
+                    lastStatusMessage = nil
+                }
                 return .succeeded(isOn: false)
             }
 
             store.saveSessionState(sessionState)
             if writeResult == .grantMissing {
                 grantRevokedHalted = true
+                disableRetryExhaustedOrHalted = true
+                activeDisableRetry = nil
+                nextAllowedDisableRetryAt = nil
                 addIssue(.grantRevoked)
                 let msg = L10n.notifyGrantRevoked(lang)
                 lastStatusMessage = msg
@@ -503,15 +559,27 @@ public final class KeepWorkingEngine {
         let readResult = powerManager.readSleepDisabled()
         updateObservedState(from: readResult)
 
-        // Retry a previously failed safety/timer disable with bounded backoff (no infinite loop!).
-        if let reason = pendingDisableReason {
-            attemptBoundedDisableRetry(reason: reason, currentRead: readResult)
+        // 1. Retry a previously failed safety/timer disable with bounded exponential backoff.
+        if let pending = activeDisableRetry {
+            attemptBoundedDisableRetry(context: pending, currentRead: readResult)
             refreshOptionalMonitors()
             refreshFloorWarningIssue()
             return
         }
 
-        // Detect external turn-off while KeepWorking thought it was managing ON.
+        // 2. If auto-disable retries were halted (budget exhausted or grant revoked), NEVER re-fire
+        //    unbounded automatic writes and NEVER overwrite the failure warning — only recover once
+        //    live readback genuinely confirms OFF.
+        if disableRetryExhaustedOrHalted {
+            if readResult.isKnownOff {
+                completeVerifiedRecovery(context: exhaustedDisableContext)
+            }
+            refreshOptionalMonitors()
+            refreshFloorWarningIssue()
+            return
+        }
+
+        // 3. Detect external turn-off while KeepWorking thought it was managing ON.
         if sessionState.appManagedSleepDisabled && readResult.isKnownOff {
             sessionState.appManagedSleepDisabled = false
             sessionState.priorExternalSleepDisabled = nil
@@ -531,17 +599,42 @@ public final class KeepWorkingEngine {
             return
         }
 
-        // Evaluate active protections when keep-awake is ON (or when we manage it and read failed).
-        if readResult.isKnownOn {
+        // 4. Detect mid-session external ON (Sleepless / AiShortVideo / manual pmset) without claiming it.
+        if !sessionState.appManagedSleepDisabled && readResult.isKnownOn {
+            if sessionState.priorExternalSleepDisabled != true {
+                sessionState.priorExternalSleepDisabled = true
+                store.saveSessionState(sessionState)
+            }
+            addIssue(.externalStatePreexisting)
+            let msg = L10n.notifyExternalOwnershipConflict(resolvedLanguage)
+            lastStatusMessage = msg
+            sendThrottledNotification(key: "external-ownership-conflict", body: msg)
+            seriousThermalSince = nil
+            removeIssue(matching: { if case .thermalSeriousPending = $0 { return true }; return false })
+            refreshOptionalMonitors()
+            refreshFloorWarningIssue()
+            return
+        }
+
+        // 5. External tool turned SleepDisabled back OFF: clear conflict marker cleanly.
+        if !sessionState.appManagedSleepDisabled && readResult.isKnownOff && sessionState.priorExternalSleepDisabled == true {
+            sessionState.priorExternalSleepDisabled = nil
+            store.saveSessionState(sessionState)
+            removeIssue(matching: { if case .externalStatePreexisting = $0 { return true }; return false })
+        }
+
+        // 6. Evaluate active safety protections ONLY when KeepWorking owns SleepDisabled,
+        //    including when readback is .unknown (never silently skip safety guards while managing ON!).
+        if shouldEnforceSafetyGuards {
             evaluateTimerExpiryIfNeeded()
-            if observedState.isOn {
+            if shouldEnforceSafetyGuards && activeDisableRetry == nil && !disableRetryExhaustedOrHalted {
                 evaluateThermalGuard()
             }
-            if observedState.isOn {
+            if shouldEnforceSafetyGuards && activeDisableRetry == nil && !disableRetryExhaustedOrHalted {
                 evaluatePowerTransitionAndBatteryGuards()
             }
         } else {
-            // Reset thermal debounce timer when inactive.
+            // Reset thermal debounce timer when inactive or not managed by KeepWorking.
             seriousThermalSince = nil
             removeIssue(matching: { if case .thermalSeriousPending = $0 { return true }; return false })
         }
@@ -552,8 +645,36 @@ public final class KeepWorkingEngine {
 
     public func handleThermalStateChanged(_ newLevel: ThermalLevel) {
         lastThermalLevel = newLevel
-        if observedState.isOn {
+
+        // Never bypass bounded backoff or retry halt with repeated automatic writes,
+        // and never overwrite an existing thermalCritical failure detail or spam notifications.
+        if activeDisableRetry != nil || disableRetryExhaustedOrHalted {
+            let currentContext = activeDisableRetry ?? exhaustedDisableContext
+            if newLevel == .critical
+                && sessionState.appManagedSleepDisabled
+                && currentContext?.safetyReason != .thermalCritical
+            {
+                let lang = resolvedLanguage
+                let detail = "critical thermal pressure while earlier sleep restore is still pending/failed"
+                addIssue(.safetyRestoreFailed(reason: .thermalCritical, detail: detail))
+                let msg = grantRevokedHalted
+                    ? L10n.notifySafetyRestoreGrantRevoked(reason: .thermalCritical, lang: lang)
+                    : L10n.notifyThermalRestoreFailed(level: .critical, detail: detail, lang: lang)
+                lastStatusMessage = msg
+                let notifKey = grantRevokedHalted ? "grant-revoked-thermal-critical" : "disable-failed-thermal-critical"
+                sendThrottledNotification(key: notifKey, body: msg)
+            }
+            return
+        }
+
+        if shouldEnforceSafetyGuards {
             evaluateThermalGuard()
+        } else if newLevel == .critical && observedState.isOn && !sessionState.appManagedSleepDisabled {
+            // Externally owned SleepDisabled = 1: warn user urgently WITHOUT modifying another app's switch.
+            addIssue(.externalStatePreexisting)
+            let msg = L10n.notifyExternalThermalWarning(resolvedLanguage)
+            lastStatusMessage = msg
+            sendThrottledNotification(key: "external-thermal-critical", body: msg)
         } else if newLevel == .critical {
             addIssue(.thermalStopped(.critical))
         }
@@ -575,7 +696,7 @@ public final class KeepWorkingEngine {
             store.saveSessionState(sessionState)
             return
         }
-        if observedState.isOn {
+        if shouldEnforceSafetyGuards {
             armTimer(minutes: preset.minutes, source: .manual)
             sessionState.persistedTimerDeadline = timerDeadline
             sessionState.persistedTimerSource = timerSource
@@ -596,11 +717,12 @@ public final class KeepWorkingEngine {
     }
 
     public func remainingTimerSeconds() -> Int? {
-        guard observedState.isOn, let deadline = timerDeadline else { return nil }
+        guard shouldEnforceSafetyGuards, let deadline = timerDeadline else { return nil }
         return max(0, Int(ceil(deadline.timeIntervalSince(clock.now))))
     }
 
     public func timerFired() {
+        guard shouldEnforceSafetyGuards, activeDisableRetry == nil, !disableRetryExhaustedOrHalted else { return }
         evaluateTimerExpiryIfNeeded(forceIfDeadlineSet: true)
     }
 
@@ -627,19 +749,24 @@ public final class KeepWorkingEngine {
         guard forceIfDeadlineSet || clock.now >= deadline else { return }
 
         let lang = resolvedLanguage
+        let context = PendingDisableContext(
+            retryKey: "timer-expiry",
+            safetyReason: nil,
+            thermalLevel: nil
+        )
         let success = performSafetyDisable(
+            context: context,
             intentSource: .timerExpired,
-            retryReason: "timer-expiry",
             onSuccessNotificationKey: "timer-expired",
             onSuccessMessage: L10n.notifyTimerExpired(lang),
             onFailureIssue: { .timerExpiryRestoreFailed($0) },
-            onFailureMessage: L10n.notifyTimerExpireFailed(lang)
+            onFailureMessage: { _ in L10n.notifyTimerExpireFailed(lang) }
         )
         if success {
             clearTimer(resetPreset: true)
         } else {
             // Keep deadline cleared from persisted intent so reboot won't re-arm,
-            // while pendingDisableReason drives bounded retry.
+            // while activeDisableRetry drives bounded retry.
             timerDeadline = nil
             timerSource = .none
             activeTimerPreset = .off
@@ -657,15 +784,24 @@ public final class KeepWorkingEngine {
         case .critical:
             seriousThermalSince = nil
             removeIssue(matching: { if case .thermalSeriousPending = $0 { return true }; return false })
-            _ = performSafetyDisable(
+            let context = PendingDisableContext(
+                retryKey: "thermal-critical",
+                safetyReason: .thermalCritical,
+                thermalLevel: .critical
+            )
+            let restored = performSafetyDisable(
+                context: context,
                 intentSource: .safetyAutoOff(.thermalCritical),
-                retryReason: "thermal-critical",
                 onSuccessNotificationKey: "thermal-critical",
                 onSuccessMessage: L10n.notifyThermalStopped(level: .critical, lang: lang),
-                onFailureIssue: { .commandFailed($0) },
-                onFailureMessage: L10n.notifyThermalStopped(level: .critical, lang: lang)
+                onFailureIssue: { .safetyRestoreFailed(reason: .thermalCritical, detail: $0) },
+                onFailureMessage: { detail in
+                    L10n.notifyThermalRestoreFailed(level: .critical, detail: detail, lang: lang)
+                }
             )
-            addIssue(.thermalStopped(.critical))
+            if restored {
+                addIssue(.thermalStopped(.critical))
+            }
         case .serious:
             let now = clock.now
             if seriousThermalSince == nil {
@@ -677,15 +813,24 @@ public final class KeepWorkingEngine {
             {
                 seriousThermalSince = nil
                 removeIssue(matching: { if case .thermalSeriousPending = $0 { return true }; return false })
-                _ = performSafetyDisable(
+                let context = PendingDisableContext(
+                    retryKey: "thermal-serious",
+                    safetyReason: .thermalSerious,
+                    thermalLevel: .serious
+                )
+                let restored = performSafetyDisable(
+                    context: context,
                     intentSource: .safetyAutoOff(.thermalSerious),
-                    retryReason: "thermal-serious",
                     onSuccessNotificationKey: "thermal-serious",
                     onSuccessMessage: L10n.notifyThermalStopped(level: .serious, lang: lang),
-                    onFailureIssue: { .commandFailed($0) },
-                    onFailureMessage: L10n.notifyThermalStopped(level: .serious, lang: lang)
+                    onFailureIssue: { .safetyRestoreFailed(reason: .thermalSerious, detail: $0) },
+                    onFailureMessage: { detail in
+                        L10n.notifyThermalRestoreFailed(level: .serious, detail: detail, lang: lang)
+                    }
                 )
-                addIssue(.thermalStopped(.serious))
+                if restored {
+                    addIssue(.thermalStopped(.serious))
+                }
             }
         }
     }
@@ -700,13 +845,20 @@ public final class KeepWorkingEngine {
         if previousPowerSource == .acPower && currentSource == .batteryPower {
             switch settings.unplugPolicy {
             case .restoreSleep:
+                let context = PendingDisableContext(
+                    retryKey: "unplug-restore",
+                    safetyReason: .unpluggedRestoreSleep,
+                    thermalLevel: nil
+                )
                 _ = performSafetyDisable(
+                    context: context,
                     intentSource: .safetyAutoOff(.unpluggedRestoreSleep),
-                    retryReason: "unplug-restore",
                     onSuccessNotificationKey: "unplug-restore",
                     onSuccessMessage: L10n.notifyUnplugRestoreSleep(lang),
-                    onFailureIssue: { .commandFailed($0) },
-                    onFailureMessage: L10n.notifyUnplugRestoreSleep(lang)
+                    onFailureIssue: { .safetyRestoreFailed(reason: .unpluggedRestoreSleep, detail: $0) },
+                    onFailureMessage: { detail in
+                        L10n.notifySafetyRestoreFailed(reason: .unpluggedRestoreSleep, detail: detail, lang: lang)
+                    }
                 )
                 return
             case .timed(let minutes):
@@ -768,13 +920,20 @@ public final class KeepWorkingEngine {
             consecutiveUnknownBatteryReads += 1
             addIssue(.batteryUnknown)
             if consecutiveUnknownBatteryReads >= settings.unknownBatteryCutoffThreshold {
+                let context = PendingDisableContext(
+                    retryKey: "unknown-battery",
+                    safetyReason: .unknownBattery,
+                    thermalLevel: nil
+                )
                 _ = performSafetyDisable(
+                    context: context,
                     intentSource: .safetyAutoOff(.unknownBattery),
-                    retryReason: "unknown-battery",
                     onSuccessNotificationKey: "unknown-battery-cutoff",
                     onSuccessMessage: L10n.notifyUnknownBatteryCutoff(lang),
-                    onFailureIssue: { .commandFailed($0) },
-                    onFailureMessage: L10n.notifyUnknownBatteryCutoff(lang)
+                    onFailureIssue: { .safetyRestoreFailed(reason: .unknownBattery, detail: $0) },
+                    onFailureMessage: { detail in
+                        L10n.notifySafetyRestoreFailed(reason: .unknownBattery, detail: detail, lang: lang)
+                    }
                 )
             }
             return
@@ -788,34 +947,44 @@ public final class KeepWorkingEngine {
 
         // Hard battery floor ALWAYS wins — even over userForcedOn!
         if percent <= settings.batteryFloorPercent {
+            let context = PendingDisableContext(
+                retryKey: "battery-floor",
+                safetyReason: .batteryFloor,
+                thermalLevel: nil
+            )
             _ = performSafetyDisable(
+                context: context,
                 intentSource: .safetyAutoOff(.batteryFloor),
-                retryReason: "battery-floor",
                 onSuccessNotificationKey: "battery-floor",
                 onSuccessMessage: L10n.notifyBatteryFloor(
                     percent: percent,
                     floor: settings.batteryFloorPercent,
                     lang: lang
                 ),
-                onFailureIssue: { .commandFailed($0) },
-                onFailureMessage: L10n.notifyBatteryFloor(
-                    percent: percent,
-                    floor: settings.batteryFloorPercent,
-                    lang: lang
-                )
+                onFailureIssue: { .safetyRestoreFailed(reason: .batteryFloor, detail: $0) },
+                onFailureMessage: { detail in
+                    L10n.notifySafetyRestoreFailed(reason: .batteryFloor, detail: detail, lang: lang)
+                }
             )
             return
         }
 
         // Low Power Mode auto-off on battery (unless user explicitly forced ON above floor).
         if lastLowPowerMode && !userForcedOn {
+            let context = PendingDisableContext(
+                retryKey: "low-power-mode",
+                safetyReason: .lowPowerMode,
+                thermalLevel: nil
+            )
             _ = performSafetyDisable(
+                context: context,
                 intentSource: .safetyAutoOff(.lowPowerMode),
-                retryReason: "low-power-mode",
                 onSuccessNotificationKey: "low-power-mode",
                 onSuccessMessage: L10n.notifyLowPowerMode(lang),
-                onFailureIssue: { .commandFailed($0) },
-                onFailureMessage: L10n.notifyLowPowerMode(lang)
+                onFailureIssue: { .safetyRestoreFailed(reason: .lowPowerMode, detail: $0) },
+                onFailureMessage: { detail in
+                    L10n.notifySafetyRestoreFailed(reason: .lowPowerMode, detail: detail, lang: lang)
+                }
             )
         }
     }
@@ -824,12 +993,12 @@ public final class KeepWorkingEngine {
 
     @discardableResult
     private func performSafetyDisable(
+        context: PendingDisableContext,
         intentSource: EnableIntentSource,
-        retryReason: String,
         onSuccessNotificationKey: String,
         onSuccessMessage: String,
         onFailureIssue: (String) -> HealthIssue,
-        onFailureMessage: String
+        onFailureMessage: (String) -> String
     ) -> Bool {
         userForcedOn = false
         clearTimer(resetPreset: false)
@@ -846,25 +1015,33 @@ public final class KeepWorkingEngine {
             sessionState.appManagedSleepDisabled = false
             sessionState.priorExternalSleepDisabled = nil
             store.saveSessionState(sessionState)
+            clearTransientFailureIssues()
             disableRetryCount = 0
             nextAllowedDisableRetryAt = nil
-            pendingDisableReason = nil
+            activeDisableRetry = nil
+            exhaustedDisableContext = nil
+            disableRetryExhaustedOrHalted = false
             lastStatusMessage = onSuccessMessage
             sendThrottledNotification(key: onSuccessNotificationKey, body: onSuccessMessage)
             return true
         }
 
+        // Restoration did NOT succeed/verify OFF: keep appManagedSleepDisabled = true and NEVER claim success!
         store.saveSessionState(sessionState)
 
         if writeResult == .grantMissing {
-            // Do NOT retry when grant is revoked — stop immediately and alert clearly.
+            // Do NOT retry when grant is revoked — halt immediately and alert clearly.
             grantRevokedHalted = true
-            pendingDisableReason = nil
+            disableRetryExhaustedOrHalted = true
+            activeDisableRetry = nil
+            exhaustedDisableContext = context
             nextAllowedDisableRetryAt = nil
             addIssue(.grantRevoked)
-            let msg = L10n.notifyGrantRevoked(resolvedLanguage)
+            let detail = describeCommandFailure(writeResult, verify: verify)
+            addIssue(onFailureIssue(detail))
+            let msg = L10n.notifySafetyRestoreGrantRevoked(reason: context.safetyReason, lang: resolvedLanguage)
             lastStatusMessage = msg
-            sendThrottledNotification(key: "grant-revoked", body: msg)
+            sendThrottledNotification(key: "grant-revoked-\(context.retryKey)", body: msg)
             return false
         }
 
@@ -872,39 +1049,49 @@ public final class KeepWorkingEngine {
         addIssue(onFailureIssue(detail))
         if writeResult == .ok {
             addIssue(.stateMismatch(expectedOn: false, observed: verify))
+        } else {
+            addIssue(.commandFailed(detail))
         }
-        scheduleNextDisableRetry(reason: retryReason)
-        lastStatusMessage = onFailureMessage
-        sendThrottledNotification(key: "disable-failed-\(retryReason)", body: onFailureMessage)
+        scheduleNextDisableRetry(context: context)
+        let failureMsg = onFailureMessage(detail)
+        lastStatusMessage = failureMsg
+        sendThrottledNotification(key: "disable-failed-\(context.retryKey)", body: failureMsg)
         return false
     }
 
-    private func scheduleNextDisableRetry(reason: String) {
-        guard !grantRevokedHalted else { return }
+    private func scheduleNextDisableRetry(context: PendingDisableContext) {
+        guard !grantRevokedHalted else {
+            activeDisableRetry = nil
+            exhaustedDisableContext = context
+            disableRetryExhaustedOrHalted = true
+            nextAllowedDisableRetryAt = nil
+            return
+        }
         if disableRetryCount < settings.maxRetryAttempts {
             let multiplier = pow(2.0, Double(disableRetryCount))
             let backoff = settings.retryBaseBackoffSeconds * multiplier
-            pendingDisableReason = reason
+            activeDisableRetry = context
+            exhaustedDisableContext = nil
+            disableRetryExhaustedOrHalted = false
             nextAllowedDisableRetryAt = clock.now.addingTimeInterval(backoff)
         } else {
-            // Retry budget exhausted — halt automatic retries to prevent infinite loops.
-            pendingDisableReason = nil
+            // Retry budget exhausted — halt automatic retries to prevent infinite loops while preserving failure alert.
+            activeDisableRetry = nil
+            exhaustedDisableContext = context
+            disableRetryExhaustedOrHalted = true
             nextAllowedDisableRetryAt = nil
         }
     }
 
-    private func attemptBoundedDisableRetry(reason: String, currentRead: SleepDisabledReadResult) {
-        guard !grantRevokedHalted else {
-            pendingDisableReason = nil
-            nextAllowedDisableRetryAt = nil
+    private func attemptBoundedDisableRetry(context: PendingDisableContext, currentRead: SleepDisabledReadResult) {
+        if currentRead.isKnownOff {
+            completeVerifiedRecovery(context: context)
             return
         }
-        if currentRead.isKnownOff {
-            sessionState.appManagedSleepDisabled = false
-            sessionState.priorExternalSleepDisabled = nil
-            store.saveSessionState(sessionState)
-            disableRetryCount = 0
-            pendingDisableReason = nil
+        guard !grantRevokedHalted else {
+            activeDisableRetry = nil
+            exhaustedDisableContext = context
+            disableRetryExhaustedOrHalted = true
             nextAllowedDisableRetryAt = nil
             return
         }
@@ -912,7 +1099,9 @@ public final class KeepWorkingEngine {
             return
         }
         guard disableRetryCount < settings.maxRetryAttempts else {
-            pendingDisableReason = nil
+            activeDisableRetry = nil
+            exhaustedDisableContext = context
+            disableRetryExhaustedOrHalted = true
             nextAllowedDisableRetryAt = nil
             return
         }
@@ -923,28 +1112,51 @@ public final class KeepWorkingEngine {
         updateObservedState(from: verify)
 
         if writeResult == .ok && verify.isKnownOff {
-            sessionState.appManagedSleepDisabled = false
-            sessionState.priorExternalSleepDisabled = nil
-            store.saveSessionState(sessionState)
-            disableRetryCount = 0
-            pendingDisableReason = nil
-            nextAllowedDisableRetryAt = nil
-            clearTransientFailureIssues()
+            completeVerifiedRecovery(context: context)
             return
         }
 
         if writeResult == .grantMissing {
             grantRevokedHalted = true
-            pendingDisableReason = nil
+            disableRetryExhaustedOrHalted = true
+            activeDisableRetry = nil
+            exhaustedDisableContext = context
             nextAllowedDisableRetryAt = nil
             addIssue(.grantRevoked)
-            let msg = L10n.notifyGrantRevoked(resolvedLanguage)
+            let msg = L10n.notifySafetyRestoreGrantRevoked(reason: context.safetyReason, lang: resolvedLanguage)
             lastStatusMessage = msg
-            sendThrottledNotification(key: "grant-revoked", body: msg)
+            sendThrottledNotification(key: "grant-revoked-\(context.retryKey)", body: msg)
             return
         }
 
-        scheduleNextDisableRetry(reason: reason)
+        let detail = describeCommandFailure(writeResult, verify: verify)
+        if writeResult == .ok {
+            addIssue(.stateMismatch(expectedOn: false, observed: verify))
+        } else {
+            addIssue(.commandFailed(detail))
+        }
+        scheduleNextDisableRetry(context: context)
+    }
+
+    private func completeVerifiedRecovery(context: PendingDisableContext?) {
+        let lang = resolvedLanguage
+        sessionState.appManagedSleepDisabled = false
+        sessionState.priorExternalSleepDisabled = nil
+        store.saveSessionState(sessionState)
+        disableRetryCount = 0
+        nextAllowedDisableRetryAt = nil
+        activeDisableRetry = nil
+        exhaustedDisableContext = nil
+        disableRetryExhaustedOrHalted = false
+        grantRevokedHalted = false
+        clearTransientFailureIssues()
+        if let level = context?.thermalLevel {
+            addIssue(.thermalStopped(level))
+        }
+        let msg = L10n.notifySafetyRestoreRecovered(reason: context?.safetyReason, lang: lang)
+        lastStatusMessage = msg
+        let key = "disable-recovered-\(context?.retryKey ?? "general")"
+        sendThrottledNotification(key: key, body: msg)
     }
 
     // MARK: - Exit Safety (Requirement 3)
@@ -1262,8 +1474,9 @@ public final class KeepWorkingEngine {
         for issue in healthIssues {
             switch issue {
             case .pmsetReadFailed, .pmsetParseError, .grantRevoked, .stateMismatch,
-                 .batteryUnknown, .thermalSeriousPending, .thermalStopped,
-                 .timerExpiryRestoreFailed, .leftoverRecoveryFailed, .exitRestoreFailed:
+                 .externalStatePreexisting, .batteryUnknown, .thermalSeriousPending,
+                 .thermalStopped, .safetyRestoreFailed, .timerExpiryRestoreFailed,
+                 .leftoverRecoveryFailed, .exitRestoreFailed:
                 return true
             default:
                 continue
@@ -1283,7 +1496,8 @@ public final class KeepWorkingEngine {
         removeIssue(matching: {
             switch $0 {
             case .grantMissing, .grantRevoked, .commandFailed, .stateMismatch,
-                 .externalStateDisabled, .timerExpiryRestoreFailed, .exitRestoreFailed:
+                 .externalStateDisabled, .safetyRestoreFailed, .timerExpiryRestoreFailed,
+                 .exitRestoreFailed:
                 return true
             default:
                 return false

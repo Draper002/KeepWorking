@@ -1,5 +1,5 @@
 // main.swift — Standalone Command Line Tools (CLT) test runner for KeepWorkingCore.
-// Runs all 18 pure-Swift state-machine test cases with ZERO XCTest and ZERO Xcode
+// Runs all 24 pure-Swift state-machine test cases with ZERO XCTest and ZERO Xcode
 // dependency. Never invokes real pmset, sudo, osascript, network, or system settings.
 //
 // Compile & run directly on a CLT-only Mac (in an isolated temp dir):
