@@ -1,4 +1,6 @@
-// Sleepless app icon generator (native, AppKit-rendered).
+// KeepWorking app icon generator (native, AppKit-rendered).
+// Derived from Sleepless (MIT License, Copyright (c) 2026 Adam Boudjemaa).
+// KeepWorking modifications Copyright (c) 2026 Draper (Draper002/KeepWorking).
 //
 // Renders the SAME coffee cup the menu bar uses -- Apple's `cup.and.saucer.fill`
 // SF Symbol, drawn in white on a continuous-curvature ("squircle") Liquid-Glass
@@ -10,7 +12,7 @@
 // size is rendered directly from the vector symbol (no raster downscaling).
 //
 // Build + run:  swiftc -O -framework AppKit make-icon.swift -o /tmp/mkicon && /tmp/mkicon [outDir]
-// Then:         iconutil -c icns Sleepless.iconset -o Sleepless.icns
+// Then:         iconutil -c icns KeepWorking.iconset -o assets/KeepWorking.icns
 //
 // Output directory = first CLI argument, else the current working directory.
 // (No hardcoded paths, so it works from any clone — build.sh passes a temp dir.)
@@ -26,7 +28,7 @@ let plateBot = NSColor(srgbRed: 192/255.0, green:  38/255.0, blue: 211/255.0, al
 let outDir = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1]
     : FileManager.default.currentDirectoryPath
-let iconset = "\(outDir)/Sleepless.iconset"
+let iconset = "\(outDir)/KeepWorking.iconset"
 
 // Continuous-curvature squircle path (superellipse, exponent ~5 ~= Apple plate).
 func squirclePath(rect: CGRect, n: CGFloat = 5.0) -> CGPath {
@@ -182,5 +184,5 @@ let specs: [(String, CGFloat)] = [
     ("icon_256x256@2x",512),("icon_512x512",512),("icon_512x512@2x",1024),
 ]
 for (name, px) in specs { write(renderIcon(px), "\(iconset)/\(name).png") }
-write(renderIcon(1024), "\(outDir)/Sleepless-1024.png")
-print("rendered iconset (\(specs.count) sizes) + Sleepless-1024.png")
+write(renderIcon(1024), "\(outDir)/KeepWorking-1024.png")
+print("rendered iconset (\(specs.count) sizes) + KeepWorking-1024.png")

@@ -1,145 +1,103 @@
 # Security Policy
 
-Sleepless asks for a narrow piece of root privilege, so it owes you a precise account
-of what that privilege is and why it is safe. This document is that account. Nothing
-here is hand-waved; every claim is something you can verify on your own machine.
+KeepWorking asks for the exact same narrow slice of root privilege as upstream
+[Sleepless](https://github.com/Aboudjem/Sleepless) (baseline `2a690e50724ffc17440ef58e5e0c9f69c82452fa`,
+MIT License © 2026 Adam Boudjemaa), so it owes you a precise, verifiable account of what
+that privilege is, what KeepWorking reads, and how it fails safely.
 
 ## Reporting a vulnerability
 
-If you find a security issue, please **do not open a public issue**. Email
-**boudjemaa.adam@gmail.com** with details and steps to reproduce. You'll get an
-acknowledgement within a few days. Coordinated disclosure is appreciated.
+If you discover a security issue in KeepWorking, please report it privately via GitHub
+Security Advisories on `https://github.com/Draper002/KeepWorking` rather than opening a
+public issue.
 
-Supported version: the latest release on the `main` branch.
+## What KeepWorking actually does as root
 
-## What Sleepless actually does
-
-Sleepless keeps a Mac awake with the lid closed by toggling an undocumented but
-long-standing `pmset` setting:
+KeepWorking toggles lid-close sleep using two exact `pmset` commands:
 
 ```
-sudo pmset -a disablesleep 1   # keep awake, even lid-closed
-sudo pmset -a disablesleep 0   # restore normal sleep
+sudo /usr/bin/pmset -a disablesleep 1   # keep awake, even lid-closed
+sudo /usr/bin/pmset -a disablesleep 0   # restore normal sleep
 ```
 
-`disablesleep` is **not** in Apple's `pmset(1)` man page (check: `man pmset`), but it
-sets the kernel's `SleepDisabled` flag, which you can observe yourself:
+Reading state (`pmset -g`, `pmset -g batt`, `sysctl -n kern.bootsessionuuid`) requires
+**no root privilege**. After every write, KeepWorking reads `pmset -g` back and refuses to
+pretend success if the command failed, the grant was revoked, or the observed system state
+disagrees.
 
-```
-pmset -g | grep SleepDisabled   # 1 = on, 0/absent = off
-```
+## The passwordless grant — strictly minimal & non-destructive
 
-Because it is undocumented, Apple could change or remove it in a future macOS. Sleepless
-reads the live value back after every toggle, so the menu-bar state always reflects
-reality rather than assuming the command worked.
-
-## The passwordless grant — exactly what it permits
-
-A GUI app has no terminal to type a password into, so Sleepless runs `pmset` through a
-tightly scoped `/etc/sudoers.d` drop-in. `install.sh` writes this (with your username
-substituted for `__USER__`), owned `root:wheel`, mode `0440`:
+`grant.sh` (called by `install.sh` or the one-time native auth prompt) installs a single
+drop-in at `/etc/sudoers.d/keepworking-disablesleep` (`root:wheel`, `0440`) validated via
+`visudo -cf`:
 
 ```
 <you> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
 ```
 
-**This grant lets one user run, as root, exactly two fully-specified commands and nothing
-else.** sudoers matches command arguments *literally* — and this rule contains **no
-wildcards** — so the match is total. From the sudoers manual: *"If a Cmnd has associated
-command line arguments, then the arguments in the Cmnd must match exactly those given by
-the user on the command line (or match the wildcards if there are any)."*
+Guarantees:
 
-Consequences you can rely on:
+- **Exact two-command scope, no wildcards.** sudoers matches command-line arguments
+  literally. No other `pmset` flags (`sleep 0`, `restoredefaults`, `hibernatemode`, etc.)
+  match the rule.
+- **No shell interpolation in privileged toggles.** `App.swift` invokes `/usr/bin/sudo`
+  using an argv array (`Process.arguments`), with `stdin = /dev/null` and `-n`
+  (non-interactive).
+- **No root LaunchDaemon and no login bypass.** KeepWorking runs only as a user-session
+  app (`LSUIElement` / LaunchAgent). Optional login auto-restore is **OFF by default**,
+  only runs after user login, and refuses to enable if thermal, battery, timer, or grant
+  checks fail.
+- **Coexistence & shared `disablesleep` ownership:** KeepWorking **never** modifies,
+  expands, or deletes an existing `/etc/sudoers.d/sleepless-disablesleep`,
+  `/Applications/Sleepless.app`, or `com.aboudjem.Sleepless` preferences. Because
+  `pmset disablesleep` is a single machine-wide kernel flag shared with other tools
+  (such as Sleepless or AiShortVideo), KeepWorking refuses to claim or overwrite an
+  externally enabled `SleepDisabled = 1` and surfaces an explicit conflict warning until
+  the other tool releases it to the OFF baseline.
+- **Honest failure reporting & bounded retries:** KeepWorking only reports that normal
+  sleep was restored when live `pmset -g` readback confirms `0`/absent. On write failure,
+  grant revocation, or ON/unknown readback during thermal/battery/unplug/timer guards, it
+  displays an urgent bilingual warning telling the user that sleep has **not** been
+  restored (open the lid, stop heavy load, check grant or run
+  `sudo /usr/bin/pmset -a disablesleep 0`), uses bounded exponential backoff retries (no
+  infinite write loops), and keeps safety guards active even if readback turns unknown
+  while KeepWorking is managing sleep.
 
-- `sudo pmset -a sleep 0`, `sudo pmset restoredefaults`, `sudo pmset -a hibernatemode 0`,
-  or any other argument vector **do not match** the rule and will demand a password. The
-  grant cannot be widened by appending flags.
-- Sleepless calls `sudo` with an **argv array**, not a shell string
-  (`Process.arguments` in `App.swift`), so there is no `/bin/sh -c`, no command
-  substitution, and no word-splitting surface inside the app.
-- There is **no helper script**. The classic sudoers footgun is a *user-writable* script
-  that root executes — rewrite it, get root. Sleepless points the rule directly at Apple's
-  `/usr/bin/pmset`, and the sudoers file itself is `root:wheel 0440` (you cannot modify it
-  without `sudo`). Both mitigations are exactly what the literature prescribes.
+## Privacy of opt-in local monitors
 
-## Honest residual risk
+Both optional monitors are **OFF by default**:
 
-The grant is passwordless **by design**: any process already running as your user can flip
-the sleep flag silently. We are not pretending the attack surface is zero. But the worst
-case is *"your Mac was kept awake, or allowed to sleep."* It is **not** data exfiltration
-and **not** root code execution — the two pinned arguments to one Apple binary do not
-provide either.
+- **Network path monitor:** Uses Apple's local `NWPathMonitor` (`Network` framework). It
+  observes local OS network interface reachability only and sends **zero external network
+  requests**.
+- **Target AI app monitor:** Uses `NSWorkspace.shared.runningApplications` and read-only
+  `/bin/ps -axo comm=` (executable path/basename only — **never** `args=`, environment
+  variables, window titles, prompts, API keys, or session content). User-entered custom
+  names are sanitized to safe basenames before storage or notification. KeepWorking never
+  restarts AI processes and makes no claims about task progress or API quotas.
+- **Opt-in Sleepless migration:** Never reads `com.aboudjem.Sleepless` preferences
+  automatically. Only reads the single `batteryFloorPercent` integer key when the user
+  explicitly clicks **Import Sleepless Settings…** and confirms.
 
-If that trade is not acceptable to you, build from source and **don't** run `install.sh`;
-you can toggle `sudo pmset -a disablesleep 1/0` manually instead and skip the grant.
+## Thermal, battery, and exit safety
 
-## Reboot resets it (a safety net you can verify)
+- **Exit verification:** On normal quit, KeepWorking restores prior real `SleepDisabled`
+  state (without overwriting third-party `SleepDisabled = 1`), verifies the read-back, and
+  blocks with an alert + manual command if restoration fails.
+- **Crash / force-kill (`kill -9`) recovery:** KeepWorking persists whether it is actively
+  managing `SleepDisabled`. On next launch during the same boot, it detects leftover state
+  and restores `disablesleep 0`. You can also recover anytime with
+  `sudo /usr/bin/pmset -a disablesleep 0` or by rebooting.
+- **Hard limits:** Battery floor (default 20%) always wins over user force-on and Low Power
+  Mode. Unknown battery readings never default to 100%. Apple `ProcessInfo.thermalState`
+  (`serious` debounced, `critical` immediate) safely disables keep-awake and never
+  auto-restarts. KeepWorking does **not** bypass macOS hardware thermal or battery shutdown
+  protections and cannot prevent all overheating (never run heavy loads lid-closed in a bag).
 
-`disablesleep` is a **runtime** setting. A reboot restores normal sleep — there is no way
-for Sleepless to leave your Mac permanently unable to sleep. Verify it yourself: toggle on,
-reboot, then `pmset -g | grep SleepDisabled` should read `0`.
+## Completely removing KeepWorking's privilege
 
-Sleepless adds a second belt-and-suspenders: a **battery-floor auto-off** (default 15%)
-that flips the flag back to `0` while the Mac is awake and discharging, so a forgotten
-"on" state can't drain the battery to empty.
-
-## Code signing, notarization, and Gatekeeper
-
-Sleepless is **ad-hoc signed and not notarized** — it has no paid Apple Developer ID. The
-trust model is *read the source, build it yourself*. (Notarization is also not a malware
-guarantee: signed, notarized macOS stealers have shipped.)
-
-- **Build from source (recommended):** locally compiled apps are **not quarantined**, so
-  Gatekeeper does not prompt — it just runs.
-- **Download the prebuilt `.app`:** a release zip carries `com.apple.quarantine`, so
-  Gatekeeper blocks first launch. Approve it via **System Settings → Privacy & Security →
-  Open Anyway**, then confirm. Note: macOS 15 (Sequoia) **removed** the old
-  right-click → Open bypass, so the System Settings path is the supported flow on macOS 15+.
-
-## Why Sleepless can't be on the Mac App Store
-
-Some people trust App Store apps more, so it is worth saying plainly: Sleepless can never
-ship there, and that is a property of what it does, not an oversight.
-
-App Review **§2.4.5(v)** states apps "may not request escalation to root privileges or use
-setuid attributes." The passwordless root `pmset` toggle is exactly that, so it is the
-decisive block. Two more rules independently rule it out: **§2.4.5(i)** (apps must be
-sandboxed, and the sandbox has no entitlement for root or arbitrary system-file writes) and
-**§2.5.2 / §2.4.5(ii)** (apps must be self-contained in their bundle and may not write
-outside their container, which the `/etc/sudoers.d` drop-in does). A privileged-helper
-workaround does not rescue it either: a helper installed from a sandboxed app must itself be
-sandboxed, so it still cannot write `/etc/sudoers.d` or run arbitrary root commands.
-
-The practical consequence: Sleepless is **direct-download / Homebrew only**, by design. The
-verification steps below, plus building from source, are how trust is established instead.
-
-## Verifying a download
-
-If you grab a prebuilt release instead of building it, you can confirm it is genuinely this
-project's build, with no Apple account and no shared secret:
-
-```sh
-shasum -a 256 -c SHA256SUMS                                  # bytes match what was published
-gh attestation verify Sleepless-<version>.zip -R Aboudjem/Sleepless   # built by this repo's release workflow
-```
-
-The full walkthrough (what each check proves, how to reproduce the build, and a VirusTotal
-scan) is in **[docs/AUDIT.md](docs/AUDIT.md)**.
-
-## Completely removing the privilege
-
-`./uninstall.sh` restores normal sleep, removes the app and login item, deletes the
-sudoers drop-in, and then **proves** revocation by showing that `sudo -n pmset …` prompts
-for a password again. The single file to audit or delete by hand is
-`/etc/sudoers.d/sleepless-disablesleep`.
-
-## Primary sources
-
-- Apple `pmset(1)` man page (no `disablesleep`): https://keith.github.io/xcode-man-pages/pmset.1.html
-- sudoers manual (exact-arg match, includedir filename rules): https://www.sudo.ws/docs/man/1.9.0/sudoers.man/
-- Passwordless sudo for programs (scope / root-own / revoke): https://jozefcipa.com/blog/how-to-use-sudo-without-a-password-in-your-programs/
-- Apple — Safely open apps / Open Anyway flow: https://support.apple.com/en-us/102445
-- Apple Developer — Sequoia removes Control-click Gatekeeper bypass: https://developer.apple.com/news/?id=saqachfa
-- Living without notarization (ad-hoc + quarantine behavior): https://eclecticlight.co/2024/10/01/living-without-notarization/
-- App Store Review Guidelines (§2.4.5 root escalation / sandbox / self-contained): https://developer.apple.com/app-store/review/guidelines/
-- GitHub artifact attestations (build provenance, SLSA): https://docs.github.com/en/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds
+Run `./uninstall.sh`. It restores normal sleep, quits `KeepWorking`, removes
+`/Applications/KeepWorking.app`, removes `com.draper002.KeepWorking` LaunchAgent, deletes
+**only** `/etc/sudoers.d/keepworking-disablesleep`, validates sudoers via `visudo -c`, and
+verifies revocation (explicitly noting if a separate untouched Sleepless grant remains on
+the machine).

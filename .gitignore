@@ -1,7 +1,11 @@
 # Build output
 build/
+dist/
+.build/
+.swiftpm/
 *.app/
 Sleepless.iconset/
+KeepWorking.iconset/
 
 # Compiled binaries / intermediates
 *.o

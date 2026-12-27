@@ -1,120 +1,341 @@
-// App.swift. Sleepless: a standalone menu-bar toggle that keeps the Mac running
-// with the lid closed (on battery, no external display) via `pmset disablesleep`.
+// App.swift — KeepWorking macOS AppKit shell and system adapters.
+// Derived from Sleepless (MIT License, Copyright (c) 2026 Adam Boudjemaa,
+// https://github.com/Aboudjem/Sleepless, baseline 2a690e50724ffc17440ef58e5e0c9f69c82452fa).
+// KeepWorking modifications Copyright (c) 2026 Draper (https://github.com/Draper002/KeepWorking).
 //
-// Mechanism (verified live on this machine; disablesleep is UNDOCUMENTED in
-// pmset(1) but real. It sets IORegistry "SleepDisabled" = Yes and disables
-// idle + Apple-menu + lid-close clamshell sleep):
-//   ON : sudo pmset -a disablesleep 1
-//   OFF: sudo pmset -a disablesleep 0
-//   READ (no root): pmset -g | grep -i SleepDisabled  (value 1 = ON; 0/absent = OFF)
-// The OFF/ON commands run passwordless via a tightly-scoped /etc/sudoers.d drop-in.
-// disablesleep is runtime-only and resets to 0 on reboot, and that reset is a
-// deliberate safety feature; the app does NOT auto re-arm.
+// Core state machine, parsers, localization, and safety invariants live in
+// Sources/KeepWorkingCore/*.swift so they can be verified by unprivileged automated tests.
+// This file provides thin macOS adapters (pmset/sudo, ProcessInfo thermal & LPM,
+// NWPathMonitor, NSWorkspace, UserDefaults, SMAppService) and the native menu-bar popover UI.
 //
-// UI: clicking the menu-bar coffee cup opens a small native popover with an NSSwitch
-// toggle (the System-Settings control), a state caption, an auto-off timer, the
-// battery-floor slider, a Launch-at-login switch, and Quit. The menu-bar glyph also
-// shows state at a glance.
-//
-// The coffee-cup metaphor is literal: an EMPTY cup means the Mac sleeps normally, a
-// FULL cup means it is being kept awake (caffeinated), and a full cup with a small
-// dot means it is awake on battery with the auto-off safety net live.
-//
-// Three small, fail-safe features layer on top, none of which adds a daemon or
-// persists OS state (so "reboot resets it" still holds):
-//   1. Auto-off timer (1h / 2h) — a one-shot in-memory Timer that flips sleep back
-//      on when it fires. Dies on quit; nothing survives a reboot.
-//   2. Launch at login (SMAppService.mainApp) — OFF by default. The app always
-//      launches reading the TRUE system state, so a login launch can never
-//      re-enable disablesleep on its own.
-//   3. Low-Power-Mode auto-off — on battery, if Low Power Mode is on, Sleepless
-//      turns itself off. Same shape as the battery floor, evaluated on the same tick.
-//
-// Build (mirrors Nexus.app): Command Line Tools `swiftc`, NO Xcode project.
-//   swiftc -O -parse-as-library -target arm64-apple-macos26.0 -framework AppKit \
-//          -framework ServiceManagement
-//   File MUST be named App.swift and compiled -parse-as-library so the
-//   @main enum + @MainActor static main() entry is Swift-6 isolation-safe.
+// Build (Command Line Tools `swiftc`, no Xcode project required):
+//   swiftc -O -parse-as-library -target arm64-apple-macos26.0 \
+//          -framework AppKit -framework ServiceManagement -framework Network \
+//          Sources/KeepWorkingCore/*.swift App.swift -o KeepWorking
+
 import AppKit
+import Foundation
+import Network
 import ServiceManagement
 
 // MARK: - Tunables
-private let pollInterval: TimeInterval = 60
-// Battery-floor config (user-adjustable via the popover slider; persisted in UserDefaults).
-private let floorKey = "batteryFloorPercent"
-private let floorDefault = 15
-private let floorMin = 5
-private let floorMax = 50
+private let pollIntervalSeconds: TimeInterval = 30
 
-// MARK: - Menu-bar coffee glyph (native SF Symbols, MONOCHROME template — state by SHAPE)
-// macOS convention: a menu-bar extra is a template image (no colour) so it adapts to light/dark
-// bars and inverts on highlight. State is read from the SILHOUETTE, not colour. The old
-// empty-vs-filled cups looked near-identical at 16 px, so we switch the silhouette dramatically
-// with steam (a hot cup = awake):
-//   OFF   (sleeps normally)        = cup.and.saucer            cup resting on its saucer, NO steam (cold/asleep)
-//   ON    (kept awake, on power)   = cup.and.heat.waves.fill   hot cup with rising steam (awake)
-//   ARMED (kept awake, on battery) = cup.and.heat.waves.fill + a small dot (awake, safety net live)
-// The no-steam → steam change reads instantly even at 16 px; the armed dot is the only extra
-// mark. All template (monochrome) — SF Symbols only, no hand-drawn paths.
-enum SleepGlyph {
-    case off
-    case on
-    case armed
+// MARK: - Safe Subprocess Runner (argv array only, never shell strings)
+private enum MacProcessRunner {
+    static func runCapture(
+        _ launchPath: String,
+        _ args: [String]
+    ) -> (exit: Int32, out: String, err: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: launchPath)
+        process.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+        env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+        process.environment = env
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            NSLog("KeepWorking: failed to launch %@: %@", launchPath, error.localizedDescription)
+            return (-1, "", "launch failed: \(error.localizedDescription)")
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (
+            process.terminationStatus,
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
 }
 
-private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
+// MARK: - macOS Dependency Adapters
+
+private final class MacPowerManager: PowerManagerProtocol {
+    func readSleepDisabled() -> SleepDisabledReadResult {
+        let res = MacProcessRunner.runCapture("/usr/bin/pmset", ["-g"])
+        return KeepWorkingParsers.parseSleepDisabled(
+            exitCode: res.exit,
+            stdout: res.out,
+            stderr: res.err
+        )
+    }
+
+    func setDisableSleep(_ enabled: Bool) -> PrivilegedCommandResult {
+        // Strictly matches the two-command NOPASSWD sudoers drop-in. Never prompts on TTY.
+        let res = MacProcessRunner.runCapture(
+            "/usr/bin/sudo",
+            ["-n", "/usr/bin/pmset", "-a", "disablesleep", enabled ? "1" : "0"]
+        )
+        return KeepWorkingParsers.classifySudoResult(exitCode: res.exit, stderr: res.err)
+    }
+}
+
+private final class MacSystemMetrics: SystemMetricsProtocol {
+    func readBattery() -> BatterySnapshot {
+        let res = MacProcessRunner.runCapture("/usr/bin/pmset", ["-g", "batt"])
+        return KeepWorkingParsers.parseBatteryStatus(
+            exitCode: res.exit,
+            stdout: res.out,
+            stderr: res.err
+        )
+    }
+
+    func isLowPowerModeEnabled() -> Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
+
+    func thermalLevel() -> ThermalLevel {
+        MacSystemMetrics.mapThermalState(ProcessInfo.processInfo.thermalState)
+    }
+
+    func bootSessionID() -> String? {
+        let res = MacProcessRunner.runCapture("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
+        guard res.exit == 0 else { return nil }
+        let trimmed = res.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func mapThermalState(_ state: ProcessInfo.ThermalState) -> ThermalLevel {
+        switch state {
+        case .nominal: return .nominal
+        case .fair: return .fair
+        case .serious: return .serious
+        case .critical: return .critical
+        @unknown default: return .serious
+        }
+    }
+}
+
+private final class MacMonitorProvider: @unchecked Sendable, MonitorProviderProtocol {
+    private let lock = NSLock()
+    private var pathMonitor: NWPathMonitor?
+    private var latestNetwork: NetworkStatusSnapshot = .unknown
+    private let monitorQueue = DispatchQueue(label: "com.draper002.KeepWorking.network-monitor")
+    var onNetworkUpdate: (@Sendable (NetworkStatusSnapshot) -> Void)?
+
+    func setNetworkMonitoringActive(_ active: Bool) {
+        lock.lock()
+        let currentlyRunning = (pathMonitor != nil)
+        if active && !currentlyRunning {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let snap = MacMonitorProvider.snapshot(from: path)
+                self?.updateNetworkSnapshot(snap)
+            }
+            pathMonitor = monitor
+            lock.unlock()
+            monitor.start(queue: monitorQueue)
+        } else if !active && currentlyRunning {
+            let existing = pathMonitor
+            pathMonitor = nil
+            latestNetwork = .unknown
+            lock.unlock()
+            existing?.cancel()
+        } else {
+            lock.unlock()
+        }
+    }
+
+    func stopAll() {
+        setNetworkMonitoringActive(false)
+    }
+
+    private func updateNetworkSnapshot(_ snap: NetworkStatusSnapshot) {
+        lock.lock()
+        latestNetwork = snap
+        let callback = onNetworkUpdate
+        lock.unlock()
+        callback?(snap)
+    }
+
+    func currentNetworkStatus() -> NetworkStatusSnapshot {
+        lock.lock()
+        let snap = latestNetwork
+        lock.unlock()
+        return snap
+    }
+
+    /// Read-only local app/process existence check. Uses NSWorkspace + `ps -axo comm=`
+    /// (executable basename only — NEVER reads command-line arguments, env, or credentials).
+    func runningProcesses() -> [RunningProcessEntry] {
+        var entries: [RunningProcessEntry] = []
+        for app in NSWorkspace.shared.runningApplications {
+            let name = KeepWorkingParsers.sanitizeProcessName(app.localizedName ?? "")
+            if !name.isEmpty || app.bundleIdentifier != nil {
+                entries.append(RunningProcessEntry(name: name, bundleIdentifier: app.bundleIdentifier))
+            }
+        }
+        let ps = MacProcessRunner.runCapture("/bin/ps", ["-axo", "comm="])
+        if ps.exit == 0 {
+            for line in ps.out.split(whereSeparator: \.isNewline) {
+                let safe = KeepWorkingParsers.sanitizeProcessName(String(line))
+                if !safe.isEmpty {
+                    entries.append(RunningProcessEntry(name: safe, bundleIdentifier: nil))
+                }
+            }
+        }
+        return entries
+    }
+
+    private static func snapshot(from path: NWPath) -> NetworkStatusSnapshot {
+        let state: NetworkPathState
+        switch path.status {
+        case .satisfied: state = .satisfied
+        case .unsatisfied: state = .unsatisfied
+        case .requiresConnection: state = .requiresConnection
+        @unknown default: state = .unknown
+        }
+
+        let iface: NetworkInterfaceKind
+        if path.usesInterfaceType(.wiredEthernet) {
+            iface = .wired
+        } else if path.usesInterfaceType(.wifi) {
+            iface = .wifi
+        } else if path.usesInterfaceType(.cellular) {
+            iface = .cellular
+        } else if state == .satisfied {
+            iface = .other
+        } else {
+            iface = .none
+        }
+
+        return NetworkStatusSnapshot(
+            state: state,
+            interfaceKind: iface,
+            isConstrained: path.isConstrained,
+            isExpensive: path.isExpensive
+        )
+    }
+}
+
+private final class UserDefaultsStateStore: StateStoreProtocol {
+    private let defaults: UserDefaults
+    private let settingsKey = "keepworking.settings.v1"
+    private let sessionKey = "keepworking.session.v1"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func loadSettings() -> KeepWorkingSettings {
+        guard let data = defaults.data(forKey: settingsKey),
+              let decoded = try? JSONDecoder().decode(KeepWorkingSettings.self, from: data)
+        else {
+            return KeepWorkingSettings()
+        }
+        return decoded
+    }
+
+    func saveSettings(_ settings: KeepWorkingSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: settingsKey)
+        }
+    }
+
+    func loadSessionState() -> PersistedSessionState {
+        guard let data = defaults.data(forKey: sessionKey),
+              let decoded = try? JSONDecoder().decode(PersistedSessionState.self, from: data)
+        else {
+            return PersistedSessionState()
+        }
+        return decoded
+    }
+
+    func saveSessionState(_ state: PersistedSessionState) {
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: sessionKey)
+        }
+    }
+}
+
+private final class MacLegacySleeplessReader: LegacySettingsReaderProtocol {
+    /// Strictly read-only, invoked ONLY after explicit user consent.
+    func readLegacySleeplessSettings() -> LegacySleeplessSettings? {
+        guard let suite = UserDefaults(suiteName: KeepWorkingConstants.legacySleeplessBundleIdentifier) else {
+            return nil
+        }
+        guard let floor = suite.object(forKey: KeepWorkingConstants.legacyBatteryFloorKey) as? Int else {
+            return nil
+        }
+        return LegacySleeplessSettings(batteryFloorPercent: floor)
+    }
+}
+
+private final class MacNotificationSink: NotificationSinkProtocol {
+    func notify(title: String, body: String) {
+        let safeTitle = KeepWorkingParsers.escapeForAppleScript(title)
+        let safeBody = KeepWorkingParsers.escapeForAppleScript(body)
+        let script = "display notification \"\(safeBody)\" with title \"\(safeTitle)\" sound name \"Tink\""
+        _ = MacProcessRunner.runCapture("/usr/bin/osascript", ["-e", script])
+    }
+}
+
+// MARK: - Menu-Bar Coffee Cup Glyph (Monochrome Template SF Symbols)
+
+private func makeCupGlyph(_ glyph: MenuBarGlyphState) -> NSImage {
     let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular).applying(.init(scale: .medium))
-    let name = (glyph == .off) ? "cup.and.saucer" : "cup.and.heat.waves.fill"
-    let base = NSImage(systemSymbolName: name, accessibilityDescription: "Sleepless")?
+    let baseName: String
+    switch glyph {
+    case .off: baseName = "cup.and.saucer"
+    case .on, .armed: baseName = "cup.and.heat.waves.fill"
+    case .warning: baseName = "cup.and.saucer"
+    }
+    let base = NSImage(systemSymbolName: baseName, accessibilityDescription: KeepWorkingConstants.appName)?
         .withSymbolConfiguration(cfg)
-        ?? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Sleepless")
+        ?? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: KeepWorkingConstants.appName)
         ?? NSImage()
 
-    guard glyph == .armed else {
+    guard glyph == .armed || glyph == .warning else {
         base.isTemplate = true
         return base
     }
-    // ARMED: full steaming cup + a small filled dot top-right (the "auto-off safety net is live"
-    // mark). Drawn in template black so it tints + inverts with the menu bar exactly like the cup.
+
     let size = base.size
-    guard size.width > 0, size.height > 0 else { base.isTemplate = true; return base }
+    guard size.width > 0, size.height > 0 else {
+        base.isTemplate = true
+        return base
+    }
+
     let composed = NSImage(size: size)
     composed.lockFocus()
     base.draw(in: NSRect(origin: .zero, size: size))
-    let d = max(size.height * 0.26, 4)
-    let dot = NSBezierPath(ovalIn: NSRect(x: size.width - d, y: size.height - d, width: d, height: d))
-    NSColor.black.setFill()
-    dot.fill()
+    let d = max(size.height * 0.28, 4.5)
+    let badgeRect = NSRect(x: size.width - d, y: size.height - d, width: d, height: d)
+    if glyph == .armed {
+        let dot = NSBezierPath(ovalIn: badgeRect)
+        NSColor.black.setFill()
+        dot.fill()
+    } else {
+        // Subtle warning triangle badge top-right while keeping the coffee-cup silhouette.
+        let tri = NSBezierPath()
+        tri.move(to: NSPoint(x: badgeRect.midX, y: badgeRect.maxY))
+        tri.line(to: NSPoint(x: badgeRect.maxX, y: badgeRect.minY))
+        tri.line(to: NSPoint(x: badgeRect.minX, y: badgeRect.minY))
+        tri.close()
+        NSColor.black.setFill()
+        tri.fill()
+    }
     composed.unlockFocus()
     composed.isTemplate = true
     return composed
 }
 
-// Flipped container so popover content lays out top-down with simple frames.
+// MARK: - Native Glass & Card Views
+
 private final class FlippedView: NSView { override var isFlipped: Bool { true } }
-
-// Brand accent (2026 "Liquid Glass" redesign): indigo -> violet -> fuchsia. The
-// violet mid-tone is the single accent the popover uses to communicate the
-// privileged "awake" state, matching the app icon's gradient mid-stop. These are
-// the only hard-coded colours; everything else stays on system semantic colours so
-// the panel still reads as a first-party control.
-private let brandAccent = NSColor(srgbRed: 139/255.0, green: 92/255.0, blue: 246/255.0, alpha: 1)   // #8B5CF6 violet
-private let brandAccentSoft = NSColor(srgbRed: 167/255.0, green: 139/255.0, blue: 250/255.0, alpha: 1) // #A78BFA
-
-// Frosted-glass popover backing: a flipped NSVisualEffectView so content still
-// lays out top-down while the panel gets a translucent, blurred material that
-// samples the desktop/windows behind it (system light/dark aware). On macOS 26 the
-// .popover material renders as the system Liquid Glass automatically; we deliberately
-// keep this native (no hand-rolled tint on the surface) so a sudo-touching panel
-// stays visually first-party. Colour lives on the controls, never the surface.
 private final class GlassView: NSVisualEffectView { override var isFlipped: Bool { true } }
 
-// Inset grouping "card" (System Settings rhythm): a flipped, layer-backed container
-// with a subtle, appearance-adaptive fill, a hairline border, and continuous-corner
-// rounding. When `active`, the card carries a faint brand-violet wash + a violet
-// hairline so the privileged "kept awake" state is unmistakable at a glance in the
-// accent colour (Apple's "tint elements, not surfaces" model). Re-resolved on
-// light/dark changes and on state changes via updateLayer.
+private let brandAccent = NSColor(srgbRed: 139/255.0, green: 92/255.0, blue: 246/255.0, alpha: 1)
+private let brandAccentSoft = NSColor(srgbRed: 167/255.0, green: 139/255.0, blue: 250/255.0, alpha: 1)
+
 private final class CardView: NSView {
     var active = false { didSet { if active != oldValue { needsDisplay = true } } }
     override var isFlipped: Bool { true }
@@ -137,190 +358,512 @@ private final class CardView: NSView {
     }
 }
 
+// MARK: - AppDelegate
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private var timer: Timer?
+    private var pollTimer: Timer?
+    private var keepAwakeTimer: Timer?
+    private var countdownTicker: Timer?
+    private var clickMonitor: Any?
+    private var thermalObserver: NSObjectProtocol?
+    private var powerOffObserver: NSObjectProtocol?
+    private var isSystemShuttingDown = false
+
     private let onGlyph = makeCupGlyph(.on)
     private let offGlyph = makeCupGlyph(.off)
     private let armedGlyph = makeCupGlyph(.armed)
+    private let warningGlyph = makeCupGlyph(.warning)
 
-    // Popover UI
+    private let monitorProvider = MacMonitorProvider()
+    private lazy var engine: KeepWorkingEngine = KeepWorkingEngine(
+        clock: SystemClock(),
+        powerManager: MacPowerManager(),
+        metrics: MacSystemMetrics(),
+        monitorProvider: monitorProvider,
+        store: UserDefaultsStateStore(),
+        legacyReader: MacLegacySleeplessReader(),
+        notifications: MacNotificationSink()
+    )
+
+    // Popover & UI controls
     private let popover = NSPopover()
+    private let popoverWidth: CGFloat = 368
+    private let popoverHeight: CGFloat = 540
+
+    private var headerMark: NSImageView!
+    private var languageControl: NSSegmentedControl!
+    private var mainCard: CardView!
+    private var keepAwakeLabel: NSTextField!
     private var toggleSwitch: NSSwitch!
-    private var mainCard: CardView!         // group-1 card; gets the brand-violet wash when awake
-    private var headerMark: NSImageView!    // header coffee mark; tints violet when awake
     private var captionLabel: NSTextField!
+    private var powerSummaryLabel: NSTextField!
+    private var thermalSummaryLabel: NSTextField!
+    private var thermalDisclaimerLabel: NSTextField!
+    private var statusBannerLabel: NSTextField!
+
+    private var timerSectionLabel: NSTextField!
+    private var timerPresetControl: NSSegmentedControl!
+    private var customTimerField: NSTextField!
+    private var customTimerApplyButton: NSButton!
+    private var countdownLabel: NSTextField!
+
+    private var powerSectionLabel: NSTextField!
+    private var unplugPolicyLabel: NSTextField!
+    private var unplugPolicyControl: NSSegmentedControl!
+    private var floorLabel: NSTextField!
     private var floorValueLabel: NSTextField!
     private var floorSlider: NSSlider!
-    private var autoOffControl: NSSegmentedControl!
-    private var countdownLabel: NSTextField!
+    private var floorWarningLabel: NSTextField!
+
+    private var startupSectionLabel: NSTextField!
+    private var loginLabel: NSTextField!
     private var loginSwitch: NSSwitch!
-    private var clickMonitor: Any?
-    private var batteryFloorPercent = floorDefault
-    private var isOn = false
-    private var userForcedOn = false   // user deliberately turned it on; honor over the Low Power Mode auto-off (the hard battery floor still wins)
+    private var autoRestoreLabel: NSTextField!
+    private var autoRestoreSwitch: NSSwitch!
 
-    // Auto-off timer (in-memory; dies on quit, never survives a reboot)
-    private var autoOffMinutes = 0           // 0 = none (stay on until off), 60, or 120
-    private var keepAwakeTimer: Timer?       // one-shot: flips sleep back on when it fires
-    private var countdownTicker: Timer?      // 1 Hz label refresh, only while the popover is open
-    private var timerEndDate: Date?
+    private var monitorsSectionLabel: NSTextField!
+    private var networkMonitorLabel: NSTextField!
+    private var networkMonitorSwitch: NSSwitch!
+    private var networkStatusLabel: NSTextField!
+    private var appMonitorLabel: NSTextField!
+    private var appMonitorSwitch: NSSwitch!
+    private var watchedAppButtons: [String: NSButton] = [:]
+    private var customAppField: NSTextField!
+    private var customAppAddButton: NSButton!
 
-    private let popoverWidth: CGFloat = 320
-    private let popoverHeight: CGFloat = 432
+    private var migrateButton: NSButton!
+    private var quitButton: NSButton!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        batteryFloorPercent = min(max((UserDefaults.standard.object(forKey: floorKey) as? Int) ?? floorDefault, floorMin), floorMax)
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.image = offGlyph
             button.action = #selector(statusClicked)
             button.target = self
         }
-        popover.behavior = .applicationDefined   // app-managed dismissal (no transient close/reopen flicker)
+
+        popover.behavior = .applicationDefined
         popover.animates = true
         popover.contentSize = NSSize(width: popoverWidth, height: popoverHeight)
         popover.contentViewController = makeContentController()
 
-        refresh()   // reflect TRUE system state on launch (never a stale assumption)
-        timer = Timer.scheduledTimer(timeInterval: pollInterval, target: self,
-                                     selector: #selector(poll), userInfo: nil, repeats: true)
+        monitorProvider.onNetworkUpdate = { [weak self] status in
+            Task { @MainActor [weak self] in
+                self?.engine.handleNetworkStatusChanged(status)
+                self?.syncUI()
+            }
+        }
+
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let level = MacSystemMetrics.mapThermalState(ProcessInfo.processInfo.thermalState)
+            Task { @MainActor [weak self] in
+                self?.engine.handleThermalStateChanged(level)
+                self?.rescheduleDeadlineTimer()
+                self?.syncUI()
+            }
+        }
+
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSystemShuttingDown = true
+            }
+        }
+
+        monitorProvider.setNetworkMonitoringActive(engine.settings.networkMonitoringEnabled)
+        engine.handleLaunch()
+        rescheduleDeadlineTimer()
+        syncUI()
+
+        pollTimer = Timer.scheduledTimer(
+            timeInterval: pollIntervalSeconds,
+            target: self,
+            selector: #selector(pollTick),
+            userInfo: nil,
+            repeats: true
+        )
     }
 
-    // MARK: - Popover content (native NSSwitch toggle, macOS-aligned)
-    private func makeContentController() -> NSViewController {
-        let W = popoverWidth, pad: CGFloat = 16
-        let contentW = W - pad * 2
-        let ci: CGFloat = 12                 // card inner padding
-        let cw = contentW - ci * 2           // card inner content width
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        stopTimersAndMonitors()
 
-        // Standard system popover material: untinted, no forced emphasis, so it reads
-        // as a first-party control (like the Wi-Fi / Sound / Battery popovers), not a
-        // themed panel. NSPopover supplies its own corner, shadow, and arrow.
+        if isSystemShuttingDown {
+            _ = engine.prepareForSystemShutdown()
+            return .terminateNow
+        }
+
+        let outcome = engine.prepareForUserQuit()
+        switch outcome {
+        case .cleanRestored, .cleanNoChangeNeeded:
+            return .terminateNow
+        case .failedToRestore(let reason, _, let manualCommand):
+            let lang = engine.resolvedLanguage
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = L10n.exitFailureAlertTitle(lang)
+            alert.informativeText = L10n.exitFailureAlertBody(
+                reason: reason,
+                manualCommand: manualCommand,
+                lang: lang
+            )
+            alert.addButton(withTitle: L10n.exitAlertRetry(lang))
+            alert.addButton(withTitle: L10n.exitAlertCancel(lang))
+            alert.addButton(withTitle: L10n.exitAlertQuitAnyway(lang))
+            NSApp.activate(ignoringOtherApps: true)
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                let retryOutcome = engine.prepareForUserQuit()
+                if case .failedToRestore = retryOutcome {
+                    restartPollingAfterCancelledQuit()
+                    syncUI()
+                    return .terminateCancel
+                }
+                return .terminateNow
+            } else if response == .alertSecondButtonReturn {
+                restartPollingAfterCancelledQuit()
+                syncUI()
+                return .terminateCancel
+            }
+            return .terminateNow
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let obs = thermalObserver {
+            NotificationCenter.default.removeObserver(obs)
+            thermalObserver = nil
+        }
+        if let obs = powerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            powerOffObserver = nil
+        }
+    }
+
+    private func stopTimersAndMonitors() {
+        pollTimer?.invalidate(); pollTimer = nil
+        keepAwakeTimer?.invalidate(); keepAwakeTimer = nil
+        countdownTicker?.invalidate(); countdownTicker = nil
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        monitorProvider.stopAll()
+    }
+
+    private func restartPollingAfterCancelledQuit() {
+        monitorProvider.setNetworkMonitoringActive(engine.settings.networkMonitoringEnabled)
+        pollTimer = Timer.scheduledTimer(
+            timeInterval: pollIntervalSeconds,
+            target: self,
+            selector: #selector(pollTick),
+            userInfo: nil,
+            repeats: true
+        )
+    }
+
+    // MARK: - Popover Layout
+
+    private func makeContentController() -> NSViewController {
+        let W = popoverWidth
+        let pad: CGFloat = 14
+        let contentW = W - pad * 2
+        let ci: CGFloat = 11
+        let cw = contentW - ci * 2
+
         let root = GlassView(frame: NSRect(x: 0, y: 0, width: W, height: popoverHeight))
         root.material = .popover
         root.blendingMode = .behindWindow
         root.state = .followsWindowActiveState
 
-        // Header: small coffee mark + "Sleepless" (quiet system glyph, not a branded logo).
-        // The mark tints to the brand violet while the Mac is kept awake.
-        let mark = NSImageView(frame: NSRect(x: pad, y: 14, width: 18, height: 18))
-        let headerCup = makeCupGlyph(.on); headerCup.isTemplate = true
+        // Header bar (fixed at top)
+        let mark = NSImageView(frame: NSRect(x: pad, y: 12, width: 18, height: 18))
+        let headerCup = makeCupGlyph(.on)
+        headerCup.isTemplate = true
         mark.image = headerCup
         mark.contentTintColor = .labelColor
         root.addSubview(mark)
         headerMark = mark
-        let title = makeLabel("Sleepless", font: .systemFont(ofSize: 14, weight: .semibold), color: .labelColor)
-        title.frame = NSRect(x: pad + 24, y: 14, width: contentW - 24, height: 20)
+
+        let title = makeLabel(KeepWorkingConstants.appName, font: .systemFont(ofSize: 14, weight: .semibold), color: .labelColor)
+        title.frame = NSRect(x: pad + 24, y: 12, width: 130, height: 20)
         root.addSubview(title)
 
-        // Grouped inset cards (System Settings rhythm) replace per-row hairline separators.
-        func makeCard(_ rect: NSRect) -> CardView {
-            let c = CardView(frame: rect)
-            c.wantsLayer = true
-            root.addSubview(c)
-            return c
-        }
+        languageControl = NSSegmentedControl(
+            labels: ["Sys", "中文", "EN"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(languageChanged(_:))
+        )
+        languageControl.controlSize = .small
+        languageControl.segmentStyle = .automatic
+        languageControl.sizeToFit()
+        let lw = max(languageControl.frame.width, 132)
+        languageControl.frame = NSRect(x: W - pad - lw, y: 11, width: lw, height: 22)
+        root.addSubview(languageControl)
+
+        // Scrollable cards container
+        let scrollTop: CGFloat = 42
+        let footerH: CGFloat = 42
+        let scrollFrame = NSRect(x: 0, y: scrollTop, width: W, height: popoverHeight - scrollTop - footerH)
+        let scrollView = NSScrollView(frame: scrollFrame)
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: W, height: 760))
         let swProto = NSSwitch().intrinsicContentSize
         let swW = swProto.width > 0 ? swProto.width : 38
         let swH = swProto.height > 0 ? swProto.height : 21
 
-        // GROUP 1 — main switch + state caption
-        let g1y: CGFloat = 46, g1h: CGFloat = 84
-        let g1 = makeCard(NSRect(x: pad, y: g1y, width: contentW, height: g1h))
-        mainCard = g1
-        let rowLabel = makeLabel("Keep awake with lid closed", font: .systemFont(ofSize: 13), color: .labelColor)
-        rowLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 22)
-        g1.addSubview(rowLabel)
+        func makeCard(_ y: CGFloat, _ h: CGFloat) -> CardView {
+            let c = CardView(frame: NSRect(x: pad, y: y, width: contentW, height: h))
+            c.wantsLayer = true
+            doc.addSubview(c)
+            return c
+        }
+
+        var y: CGFloat = 4
+
+        // CARD 1 — Main switch + power/thermal summary + health banner
+        let c1H: CGFloat = 158
+        let c1 = makeCard(y, c1H)
+        mainCard = c1
+        keepAwakeLabel = makeLabel("", font: .systemFont(ofSize: 13, weight: .medium), color: .labelColor)
+        keepAwakeLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 20)
+        c1.addSubview(keepAwakeLabel)
+
         toggleSwitch = NSSwitch()
         toggleSwitch.target = self
         toggleSwitch.action = #selector(switchToggled(_:))
-        toggleSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + (22 - swH) / 2, width: swW, height: swH)
-        g1.addSubview(toggleSwitch)
-        captionLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-        captionLabel.frame = NSRect(x: ci, y: ci + 30, width: cw, height: 32)
-        captionLabel.usesSingleLineMode = false
-        captionLabel.lineBreakMode = .byWordWrapping
-        captionLabel.maximumNumberOfLines = 2
-        captionLabel.cell?.wraps = true
-        g1.addSubview(captionLabel)
+        toggleSwitch.frame = NSRect(x: contentW - ci - swW, y: ci, width: swW, height: swH)
+        c1.addSubview(toggleSwitch)
 
-        // GROUP 2 — auto-off timer (label + segmented [Off | 1h | 2h] + countdown)
-        let g2y = g1y + g1h + 12, g2h: CGFloat = 78
-        let g2 = makeCard(NSRect(x: pad, y: g2y, width: contentW, height: g2h))
-        let timerLabel = makeLabel("Auto-off timer", font: .systemFont(ofSize: 13), color: .labelColor)
-        timerLabel.frame = NSRect(x: ci, y: ci + 3, width: 110, height: 22)
-        g2.addSubview(timerLabel)
-        autoOffControl = NSSegmentedControl(labels: ["Off", "1h", "2h"],
-                                            trackingMode: .selectOne,
-                                            target: self, action: #selector(autoOffChanged(_:)))
-        autoOffControl.selectedSegment = 0
-        autoOffControl.controlSize = .regular
-        autoOffControl.segmentStyle = .automatic
-        autoOffControl.sizeToFit()
-        let segSize = autoOffControl.frame.size
-        let segW = segSize.width > 0 ? segSize.width : 150
-        autoOffControl.frame = NSRect(x: contentW - ci - segW, y: ci, width: segW, height: max(segSize.height, 24))
-        g2.addSubview(autoOffControl)
-        countdownLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-        countdownLabel.frame = NSRect(x: ci, y: ci + 36, width: cw, height: 16)
-        g2.addSubview(countdownLabel)
+        captionLabel = makeWrappingLabel("", font: .systemFont(ofSize: 11.5), color: .secondaryLabelColor, lines: 2)
+        captionLabel.frame = NSRect(x: ci, y: ci + 26, width: cw, height: 32)
+        c1.addSubview(captionLabel)
 
-        // GROUP 3 — battery-floor (label + value + slider + min/max hints)
-        let g3y = g2y + g2h + 12, g3h: CGFloat = 92
-        let g3 = makeCard(NSRect(x: pad, y: g3y, width: contentW, height: g3h))
-        let floorLabel = makeLabel("Auto-off at low battery", font: .systemFont(ofSize: 13), color: .labelColor)
-        floorLabel.frame = NSRect(x: ci, y: ci, width: cw - 54, height: 18)
-        g3.addSubview(floorLabel)
-        floorValueLabel = makeLabel("\(batteryFloorPercent)%", font: .systemFont(ofSize: 13, weight: .semibold), color: .secondaryLabelColor)
+        powerSummaryLabel = makeLabel("", font: .systemFont(ofSize: 11), color: .secondaryLabelColor)
+        powerSummaryLabel.frame = NSRect(x: ci, y: ci + 62, width: cw, height: 16)
+        c1.addSubview(powerSummaryLabel)
+
+        thermalSummaryLabel = makeLabel("", font: .systemFont(ofSize: 11), color: .secondaryLabelColor)
+        thermalSummaryLabel.frame = NSRect(x: ci, y: ci + 80, width: cw, height: 16)
+        c1.addSubview(thermalSummaryLabel)
+
+        thermalDisclaimerLabel = makeWrappingLabel("", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor, lines: 2)
+        thermalDisclaimerLabel.frame = NSRect(x: ci, y: ci + 98, width: cw, height: 24)
+        c1.addSubview(thermalDisclaimerLabel)
+
+        statusBannerLabel = makeWrappingLabel("", font: .systemFont(ofSize: 10.5, weight: .medium), color: .systemOrange, lines: 2)
+        statusBannerLabel.frame = NSRect(x: ci, y: ci + 124, width: cw, height: 26)
+        c1.addSubview(statusBannerLabel)
+
+        y += c1H + 10
+
+        // CARD 2 — Timer presets + custom input + countdown
+        let c2H: CGFloat = 112
+        let c2 = makeCard(y, c2H)
+        timerSectionLabel = makeLabel("", font: .systemFont(ofSize: 12.5, weight: .medium), color: .labelColor)
+        timerSectionLabel.frame = NSRect(x: ci, y: ci, width: cw, height: 18)
+        c2.addSubview(timerSectionLabel)
+
+        timerPresetControl = NSSegmentedControl(
+            labels: ["Off", "30m", "1h", "2h", "4h", "8h"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(timerPresetChanged(_:))
+        )
+        timerPresetControl.controlSize = .small
+        timerPresetControl.segmentStyle = .automatic
+        timerPresetControl.frame = NSRect(x: ci, y: ci + 24, width: cw, height: 22)
+        c2.addSubview(timerPresetControl)
+
+        customTimerField = NSTextField(frame: NSRect(x: ci, y: ci + 52, width: cw - 68, height: 22))
+        customTimerField.controlSize = .small
+        customTimerField.font = .systemFont(ofSize: 11.5)
+        c2.addSubview(customTimerField)
+
+        customTimerApplyButton = NSButton(title: "Apply", target: self, action: #selector(applyCustomTimer))
+        customTimerApplyButton.controlSize = .small
+        customTimerApplyButton.bezelStyle = .rounded
+        customTimerApplyButton.frame = NSRect(x: contentW - ci - 62, y: ci + 52, width: 62, height: 22)
+        c2.addSubview(customTimerApplyButton)
+
+        countdownLabel = makeLabel("", font: .systemFont(ofSize: 11.5), color: .secondaryLabelColor)
+        countdownLabel.frame = NSRect(x: ci, y: ci + 80, width: cw, height: 16)
+        c2.addSubview(countdownLabel)
+
+        y += c2H + 10
+
+        // CARD 3 — Power mode & hard battery floor
+        let c3H: CGFloat = 148
+        let c3 = makeCard(y, c3H)
+        powerSectionLabel = makeLabel("", font: .systemFont(ofSize: 12.5, weight: .medium), color: .labelColor)
+        powerSectionLabel.frame = NSRect(x: ci, y: ci, width: cw, height: 18)
+        c3.addSubview(powerSectionLabel)
+
+        unplugPolicyLabel = makeLabel("", font: .systemFont(ofSize: 11.5), color: .secondaryLabelColor)
+        unplugPolicyLabel.frame = NSRect(x: ci, y: ci + 22, width: cw, height: 16)
+        c3.addSubview(unplugPolicyLabel)
+
+        unplugPolicyControl = NSSegmentedControl(
+            labels: ["Restore sleep", "Timer 60m", "Continue"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(unplugPolicyChanged(_:))
+        )
+        unplugPolicyControl.controlSize = .small
+        unplugPolicyControl.segmentStyle = .automatic
+        unplugPolicyControl.frame = NSRect(x: ci, y: ci + 42, width: cw, height: 22)
+        c3.addSubview(unplugPolicyControl)
+
+        floorLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .labelColor)
+        floorLabel.frame = NSRect(x: ci, y: ci + 72, width: cw - 52, height: 16)
+        c3.addSubview(floorLabel)
+
+        floorValueLabel = makeLabel("20%", font: .systemFont(ofSize: 12, weight: .semibold), color: .secondaryLabelColor)
         floorValueLabel.alignment = .right
-        floorValueLabel.frame = NSRect(x: contentW - ci - 54, y: ci, width: 54, height: 18)
-        g3.addSubview(floorValueLabel)
-        floorSlider = NSSlider(value: Double(batteryFloorPercent), minValue: Double(floorMin), maxValue: Double(floorMax),
-                               target: self, action: #selector(floorSliderChanged(_:)))
-        floorSlider.isContinuous = true          // live update while dragging
-        floorSlider.controlSize = .regular
-        floorSlider.frame = NSRect(x: ci, y: ci + 26, width: cw, height: 20)
-        g3.addSubview(floorSlider)
-        let minHint = makeLabel("\(floorMin)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
-        minHint.frame = NSRect(x: ci, y: ci + 50, width: 34, height: 13)
-        g3.addSubview(minHint)
-        let maxHint = makeLabel("\(floorMax)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
-        maxHint.alignment = .right
-        maxHint.frame = NSRect(x: contentW - ci - 34, y: ci + 50, width: 34, height: 13)
-        g3.addSubview(maxHint)
+        floorValueLabel.frame = NSRect(x: contentW - ci - 52, y: ci + 72, width: 52, height: 16)
+        c3.addSubview(floorValueLabel)
 
-        // GROUP 4 — launch at login (off by default; never auto-enables sleep prevention)
-        let g4y = g3y + g3h + 12, g4h: CGFloat = 46
-        let g4 = makeCard(NSRect(x: pad, y: g4y, width: contentW, height: g4h))
-        let loginLabel = makeLabel("Launch at login", font: .systemFont(ofSize: 13), color: .labelColor)
-        loginLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 22)
-        g4.addSubview(loginLabel)
+        floorSlider = NSSlider(
+            value: Double(engine.settings.batteryFloorPercent),
+            minValue: Double(KeepWorkingConstants.batteryFloorMin),
+            maxValue: Double(KeepWorkingConstants.batteryFloorMax),
+            target: self,
+            action: #selector(floorSliderChanged(_:))
+        )
+        floorSlider.isContinuous = true
+        floorSlider.frame = NSRect(x: ci, y: ci + 92, width: cw, height: 20)
+        c3.addSubview(floorSlider)
+
+        floorWarningLabel = makeWrappingLabel("", font: .systemFont(ofSize: 10), color: .systemOrange, lines: 2)
+        floorWarningLabel.frame = NSRect(x: ci, y: ci + 114, width: cw, height: 24)
+        c3.addSubview(floorWarningLabel)
+
+        y += c3H + 10
+
+        // CARD 4 — Startup & Opt-In Auto-Restore
+        let c4H: CGFloat = 92
+        let c4 = makeCard(y, c4H)
+        startupSectionLabel = makeLabel("", font: .systemFont(ofSize: 12.5, weight: .medium), color: .labelColor)
+        startupSectionLabel.frame = NSRect(x: ci, y: ci, width: cw, height: 18)
+        c4.addSubview(startupSectionLabel)
+
+        loginLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .labelColor)
+        loginLabel.frame = NSRect(x: ci, y: ci + 24, width: cw - swW - 8, height: 20)
+        c4.addSubview(loginLabel)
+
         loginSwitch = NSSwitch()
         loginSwitch.target = self
         loginSwitch.action = #selector(loginToggled(_:))
-        loginSwitch.state = loginItemEnabled() ? .on : .off
-        loginSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + (22 - swH) / 2, width: swW, height: swH)
-        g4.addSubview(loginSwitch)
+        loginSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + 23, width: swW, height: swH)
+        c4.addSubview(loginSwitch)
 
-        // Footer — Quit (separated by space, not a hairline)
-        let quit = NSButton(title: "Quit Sleepless", target: self, action: #selector(quit))
-        quit.controlSize = .regular
-        quit.bezelStyle = .rounded
-        quit.sizeToFit()
-        let qs = quit.frame.size
-        quit.frame = NSRect(x: W - pad - qs.width, y: g4y + g4h + 12, width: qs.width, height: qs.height)
-        root.addSubview(quit)
+        autoRestoreLabel = makeLabel("", font: .systemFont(ofSize: 11.5), color: .labelColor)
+        autoRestoreLabel.frame = NSRect(x: ci, y: ci + 54, width: cw - swW - 8, height: 20)
+        c4.addSubview(autoRestoreLabel)
+
+        autoRestoreSwitch = NSSwitch()
+        autoRestoreSwitch.target = self
+        autoRestoreSwitch.action = #selector(autoRestoreToggled(_:))
+        autoRestoreSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + 53, width: swW, height: swH)
+        c4.addSubview(autoRestoreSwitch)
+
+        y += c4H + 10
+
+        // CARD 5 — Opt-in Read-Only Local Monitors
+        let watchedCount = engine.settings.watchedApps.count
+        let c5H: CGFloat = 126 + CGFloat(watchedCount) * 22
+        let c5 = makeCard(y, c5H)
+        monitorsSectionLabel = makeLabel("", font: .systemFont(ofSize: 12.5, weight: .medium), color: .labelColor)
+        monitorsSectionLabel.frame = NSRect(x: ci, y: ci, width: cw, height: 18)
+        c5.addSubview(monitorsSectionLabel)
+
+        networkMonitorLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .labelColor)
+        networkMonitorLabel.frame = NSRect(x: ci, y: ci + 24, width: cw - swW - 8, height: 20)
+        c5.addSubview(networkMonitorLabel)
+
+        networkMonitorSwitch = NSSwitch()
+        networkMonitorSwitch.target = self
+        networkMonitorSwitch.action = #selector(networkMonitorToggled(_:))
+        networkMonitorSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + 23, width: swW, height: swH)
+        c5.addSubview(networkMonitorSwitch)
+
+        networkStatusLabel = makeLabel("", font: .systemFont(ofSize: 11), color: .secondaryLabelColor)
+        networkStatusLabel.frame = NSRect(x: ci, y: ci + 46, width: cw, height: 16)
+        c5.addSubview(networkStatusLabel)
+
+        appMonitorLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .labelColor)
+        appMonitorLabel.frame = NSRect(x: ci, y: ci + 68, width: cw - swW - 8, height: 20)
+        c5.addSubview(appMonitorLabel)
+
+        appMonitorSwitch = NSSwitch()
+        appMonitorSwitch.target = self
+        appMonitorSwitch.action = #selector(appMonitorToggled(_:))
+        appMonitorSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + 67, width: swW, height: swH)
+        c5.addSubview(appMonitorSwitch)
+
+        var appY: CGFloat = ci + 92
+        watchedAppButtons.removeAll()
+        for spec in engine.settings.watchedApps {
+            let cb = NSButton(checkboxWithTitle: spec.displayName, target: self, action: #selector(watchedAppCheckToggled(_:)))
+            cb.controlSize = .small
+            cb.font = .systemFont(ofSize: 11.5)
+            cb.identifier = NSUserInterfaceItemIdentifier(spec.id)
+            cb.frame = NSRect(x: ci + 4, y: appY, width: cw - 4, height: 18)
+            c5.addSubview(cb)
+            watchedAppButtons[spec.id] = cb
+            appY += 22
+        }
+
+        customAppField = NSTextField(frame: NSRect(x: ci, y: appY + 4, width: cw - 68, height: 22))
+        customAppField.controlSize = .small
+        customAppField.font = .systemFont(ofSize: 11)
+        customAppField.placeholderString = "App / process"
+        c5.addSubview(customAppField)
+
+        customAppAddButton = NSButton(title: "+", target: self, action: #selector(addCustomAppClicked))
+        customAppAddButton.controlSize = .small
+        customAppAddButton.bezelStyle = .rounded
+        customAppAddButton.frame = NSRect(x: contentW - ci - 62, y: appY + 4, width: 62, height: 22)
+        c5.addSubview(customAppAddButton)
+
+        y += c5H + 12
+        doc.frame = NSRect(x: 0, y: 0, width: W, height: y)
+        scrollView.documentView = doc
+        root.addSubview(scrollView)
+
+        // Footer bar (fixed at bottom)
+        let footerY = popoverHeight - footerH + 8
+        migrateButton = NSButton(title: "", target: self, action: #selector(migrateSleeplessClicked))
+        migrateButton.controlSize = .small
+        migrateButton.bezelStyle = .rounded
+        migrateButton.frame = NSRect(x: pad, y: footerY, width: 174, height: 24)
+        root.addSubview(migrateButton)
+
+        quitButton = NSButton(title: "", target: self, action: #selector(quitClicked))
+        quitButton.controlSize = .regular
+        quitButton.bezelStyle = .rounded
+        quitButton.frame = NSRect(x: W - pad - 146, y: footerY - 1, width: 146, height: 26)
+        root.addSubview(quitButton)
 
         let vc = NSViewController()
         vc.view = root
         return vc
     }
 
-    private func makeLabel(_ s: String, font: NSFont, color: NSColor) -> NSTextField {
-        let t = NSTextField(labelWithString: s)
+    private func makeLabel(_ text: String, font: NSFont, color: NSColor) -> NSTextField {
+        let t = NSTextField(labelWithString: text)
         t.font = font
         t.textColor = color
         t.isEditable = false
@@ -329,104 +872,417 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return t
     }
 
-    // MARK: - Click the menu-bar cup to open/close the popover
+    private func makeWrappingLabel(_ text: String, font: NSFont, color: NSColor, lines: Int) -> NSTextField {
+        let t = makeLabel(text, font: font, color: color)
+        t.usesSingleLineMode = false
+        t.lineBreakMode = .byWordWrapping
+        t.maximumNumberOfLines = lines
+        t.cell?.wraps = true
+        return t
+    }
+
+    // MARK: - Popover Open / Close
+
     @objc private func statusClicked() {
         if popover.isShown { closePopover() } else { openPopover() }
     }
 
     private func openPopover() {
-        refresh()                              // sync switch/caption to TRUE state before showing
-        loginSwitch?.state = loginItemEnabled() ? .on : .off
+        engine.poll()
+        rescheduleDeadlineTimer()
+        syncUI()
         guard let button = statusItem.button else { return }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
-        if keepAwakeTimer != nil { startCountdownTicker() }
+        if engine.timerDeadline != nil { startCountdownTicker() }
         updateCountdownLabel()
-        // Close when the user clicks anywhere outside the app (status bar, another app, desktop).
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
+            Task { @MainActor [weak self] in
+                self?.closePopover()
+            }
         }
     }
 
     private func closePopover() {
         popover.performClose(nil)
-        countdownTicker?.invalidate(); countdownTicker = nil   // stop the 1 Hz label refresh (keep-awake timer keeps running)
+        countdownTicker?.invalidate(); countdownTicker = nil
         if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
     }
 
+    // MARK: - Actions
+
+    @objc private func pollTick() {
+        engine.poll()
+        rescheduleDeadlineTimer()
+        syncUI()
+    }
+
     @objc private func switchToggled(_ sender: NSSwitch) {
-        if performToggle(wantOn: sender.state == .on) {
-            sender.state = .off   // setup needed / failed: reflect reality (performToggle notified)
+        let wantOn = (sender.state == .on)
+        let outcome = engine.userToggle(wantOn: wantOn)
+        if wantOn, outcome == .needsGrantSetup, installGrantViaAuth() {
+            _ = engine.userToggle(wantOn: true)
         }
+        rescheduleDeadlineTimer()
+        syncUI()
     }
 
-    // Core keep-awake toggle, decoupled from the UI sender. Returns true ONLY when the user
-    // must act (the passwordless grant is missing and setup did not complete) so the caller can
-    // reflect OFF. The decision to prompt is made on the REAL sudo result (see setDisableSleep),
-    // never by re-reading SleepDisabled: a successful sudo means the command ran, even if a
-    // safety net (Low Power Mode / battery floor) legitimately turns sleep back on afterwards —
-    // which must NOT be mistaken for "permission missing" and trigger a password prompt. This
-    // unobservable, state-proxy decision is what made earlier releases re-prompt spuriously.
-    @discardableResult
-    private func performToggle(wantOn: Bool) -> Bool {
-        var result = setDisableSleep(wantOn)
-        // Only a genuinely MISSING grant warrants the one-time native-auth setup. A successful
-        // sudo (.ok) — or any other failure — never re-prompts here.
-        if wantOn, result == .grantMissing {
-            if installGrantViaAuth() { result = setDisableSleep(true) }
-            if result != .ok {
-                notify("Couldn't keep awake. The permission isn't set up yet.")
-                return true
+    @objc private func languageChanged(_ sender: NSSegmentedControl) {
+        let pref: AppLanguage
+        switch sender.selectedSegment {
+        case 1: pref = .zhHans
+        case 2: pref = .en
+        default: pref = .system
+        }
+        engine.setLanguage(pref)
+        syncUI()
+    }
+
+    @objc private func timerPresetChanged(_ sender: NSSegmentedControl) {
+        let presets = TimerPreset.standardPresets
+        let idx = sender.selectedSegment
+        let chosen = (idx >= 0 && idx < presets.count) ? presets[idx] : .off
+        engine.selectTimerPreset(chosen)
+        rescheduleDeadlineTimer()
+        syncUI()
+    }
+
+    @objc private func applyCustomTimer() {
+        let text = customTimerField.stringValue
+        let result = engine.setCustomTimer(input: text)
+        if case .success = result {
+            customTimerField.stringValue = ""
+        }
+        rescheduleDeadlineTimer()
+        syncUI()
+    }
+
+    @objc private func unplugPolicyChanged(_ sender: NSSegmentedControl) {
+        switch sender.selectedSegment {
+        case 1: engine.setUnplugPolicy(.timed(minutes: KeepWorkingConstants.defaultUnplugTimerMinutes))
+        case 2: engine.setUnplugPolicy(.continueOnBattery)
+        default: engine.setUnplugPolicy(.restoreSleep)
+        }
+        syncUI()
+    }
+
+    @objc private func floorSliderChanged(_ sender: NSSlider) {
+        let value = Int(sender.doubleValue.rounded())
+        engine.setBatteryFloor(value)
+        syncUI()
+    }
+
+    @objc private func loginToggled(_ sender: NSSwitch) {
+        do {
+            if sender.state == .on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
             }
+        } catch {
+            NSLog("KeepWorking: login item update failed: %@", error.localizedDescription)
         }
-        // A deliberate, successful turn-on wins over the Low Power Mode auto-off (hard floor still wins).
-        userForcedOn = wantOn && result == .ok
-        refresh()                              // applies UI + safety nets; switch reflects reality
-        if isOn, autoOffMinutes > 0 { startKeepAwakeTimer(minutes: autoOffMinutes) }
-        return false
+        syncUI()
     }
 
-    // Install the one-time scoped grant via a SINGLE native macOS authorization (the
-    // standard Touch ID / password sheet) — no Terminal. Runs the bundled, audited
-    // grant.sh as root through osascript's "with administrator privileges"; grant.sh is
-    // root-aware so it writes the sudoers drop-in directly with no inner sudo prompt.
-    // Returns true once the passwordless grant is in place; after that the app never asks again.
+    @objc private func autoRestoreToggled(_ sender: NSSwitch) {
+        engine.setAutoRestoreAtLogin(sender.state == .on)
+        syncUI()
+    }
+
+    @objc private func networkMonitorToggled(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        monitorProvider.setNetworkMonitoringActive(enabled)
+        engine.setNetworkMonitoring(enabled)
+        syncUI()
+    }
+
+    @objc private func appMonitorToggled(_ sender: NSSwitch) {
+        engine.setAppMonitoring(sender.state == .on)
+        syncUI()
+    }
+
+    @objc private func watchedAppCheckToggled(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        engine.setWatchedAppEnabled(id: id, enabled: sender.state == .on)
+        syncUI()
+    }
+
+    @objc private func addCustomAppClicked() {
+        let raw = customAppField.stringValue
+        guard engine.addCustomWatchedApp(rawName: raw) != nil else { return }
+        customAppField.stringValue = ""
+        popover.contentViewController = makeContentController()
+        syncUI()
+    }
+
+    @objc private func migrateSleeplessClicked() {
+        let lang = engine.resolvedLanguage
+        let confirm = NSAlert()
+        confirm.alertStyle = .informational
+        confirm.messageText = L10n.migrateSleeplessButton(lang)
+        confirm.informativeText = lang == .zhHans
+            ? "仅以只读方式读取原版 Sleepless 的电量底线设置（batteryFloorPercent），不会修改、替换或删除您现有的 Sleepless 应用和 sudoers 授权。是否继续？"
+            : "Read-only import of the battery floor setting (batteryFloorPercent) from Sleepless. Your existing Sleepless app, settings, and sudoers grant will NOT be modified or removed. Continue?"
+        confirm.addButton(withTitle: lang == .zhHans ? "导入" : "Import")
+        confirm.addButton(withTitle: lang == .zhHans ? "取消" : "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        let confirmed = (confirm.runModal() == .alertFirstButtonReturn)
+        let outcome = engine.migrateFromSleepless(userConfirmed: confirmed)
+        let info = NSAlert()
+        info.alertStyle = outcome.safetyWarning ? .warning : .informational
+        info.messageText = KeepWorkingConstants.appName
+        info.informativeText = outcome.message
+        info.runModal()
+        syncUI()
+    }
+
+    @objc private func quitClicked() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - One-Time Native Auth for Scoped Grant
+
     @discardableResult
     private func installGrantViaAuth() -> Bool {
+        let lang = engine.resolvedLanguage
         let intro = NSAlert()
         intro.alertStyle = .informational
-        intro.messageText = "Enable keeping your Mac awake"
-        intro.informativeText = "Sleepless flips a protected macOS setting (pmset disablesleep), so it needs your permission once. macOS will ask you to authenticate (Touch ID or your password). After that the switch works instantly, with no more prompts."
-        intro.addButton(withTitle: "Enable")
-        intro.addButton(withTitle: "Not now")
+        intro.messageText = L10n.grantPromptTitle(lang)
+        intro.informativeText = L10n.grantPromptBody(lang)
+        intro.addButton(withTitle: L10n.grantPromptEnable(lang))
+        intro.addButton(withTitle: L10n.grantPromptCancel(lang))
         NSApp.activate(ignoringOtherApps: true)
         guard intro.runModal() == .alertFirstButtonReturn else { return false }
 
         guard let res = Bundle.main.resourcePath else { return false }
         let grant = res + "/grant.sh"
-        // Pass the REAL user: under the native auth sheet grant.sh runs as root with
-        // SUDO_USER unset, so without this the grant would be written for "root" (useless).
-        let shellCmd = "SLEEPLESS_USER='\(NSUserName())' /bin/bash '\(grant)' --yes"
-        // escape for an AppleScript string literal, then run with one native auth sheet
-        let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let safeUser = NSUserName().replacingOccurrences(of: "'", with: "'\\''")
+        let safeGrant = grant.replacingOccurrences(of: "'", with: "'\\''")
+        let shellCmd = "KEEPWORKING_USER='\(safeUser)' /bin/bash '\(safeGrant)' --yes"
+        let escaped = KeepWorkingParsers.escapeForAppleScript(shellCmd)
         let osa = "do shell script \"\(escaped)\" with administrator privileges"
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", osa]
-        proc.standardOutput = Pipe(); proc.standardError = Pipe()
-        do { try proc.run(); proc.waitUntilExit() }
-        catch { notify("Couldn't start the one-time setup."); return false }
-        if proc.terminationStatus == 0 { return true }   // grant.sh installed the rule successfully
-        if proc.terminationStatus != 128 {               // 128 = user cancelled the auth sheet
-            notify("Setup didn't complete. Try again, or run grant.sh from the app bundle.")
-        }
-        return false
+        let result = MacProcessRunner.runCapture("/usr/bin/osascript", ["-e", osa])
+        return result.exit == 0
     }
 
-    // A brief, subtle pulse on the menu-bar glyph whenever the state (and thus the cup
-    // shape) changes, so the change is noticeable. Opacity-only: no layer geometry is
-    // mutated, so it can't shift the status item on any macOS version.
+    // MARK: - Deadline & Countdown Timers
+
+    private func rescheduleDeadlineTimer() {
+        keepAwakeTimer?.invalidate()
+        keepAwakeTimer = nil
+
+        guard let remaining = engine.remainingTimerSeconds() else {
+            countdownTicker?.invalidate()
+            countdownTicker = nil
+            updateCountdownLabel()
+            return
+        }
+
+        if remaining <= 0 {
+            engine.timerFired()
+            syncUI()
+            return
+        }
+
+        keepAwakeTimer = Timer.scheduledTimer(
+            timeInterval: TimeInterval(remaining),
+            target: self,
+            selector: #selector(deadlineTimerFired),
+            userInfo: nil,
+            repeats: false
+        )
+        if popover.isShown { startCountdownTicker() }
+        updateCountdownLabel()
+    }
+
+    @objc private func deadlineTimerFired() {
+        engine.timerFired()
+        rescheduleDeadlineTimer()
+        syncUI()
+    }
+
+    private func startCountdownTicker() {
+        countdownTicker?.invalidate()
+        countdownTicker = Timer.scheduledTimer(
+            timeInterval: 1,
+            target: self,
+            selector: #selector(countdownTick),
+            userInfo: nil,
+            repeats: true
+        )
+    }
+
+    @objc private func countdownTick() {
+        updateCountdownLabel()
+    }
+
+    private func updateCountdownLabel() {
+        guard let remaining = engine.remainingTimerSeconds(), remaining > 0 else {
+            countdownLabel?.stringValue = ""
+            return
+        }
+        let formatted = KeepWorkingParsers.formatCountdown(remainingSeconds: remaining)
+        countdownLabel?.stringValue = L10n.countdownText(
+            formatted: formatted,
+            source: engine.timerSource,
+            lang: engine.resolvedLanguage
+        )
+    }
+
+    // MARK: - UI Synchronization from Engine Snapshot
+
+    private func syncUI() {
+        let snap = engine.snapshot
+        let lang = snap.language
+
+        // Menu-bar glyph + tooltip
+        if let button = statusItem.button {
+            let newImage: NSImage
+            switch snap.glyph {
+            case .off: newImage = offGlyph
+            case .on: newImage = onGlyph
+            case .armed: newImage = armedGlyph
+            case .warning: newImage = warningGlyph
+            }
+            if button.image !== newImage {
+                button.image = newImage
+                pulseStatusItem()
+            }
+            switch snap.glyph {
+            case .off:
+                button.toolTip = L10n.tooltipOff(lang)
+            case .on:
+                button.toolTip = L10n.tooltipOn(floorPercent: snap.settings.batteryFloorPercent, armed: false, lang: lang)
+            case .armed:
+                button.toolTip = L10n.tooltipOn(floorPercent: snap.settings.batteryFloorPercent, armed: true, lang: lang)
+            case .warning:
+                button.toolTip = L10n.tooltipWarning(lang)
+            }
+        }
+
+        // Language selector
+        switch snap.settings.language {
+        case .system: languageControl?.selectedSegment = 0
+        case .zhHans: languageControl?.selectedSegment = 1
+        case .en: languageControl?.selectedSegment = 2
+        }
+        languageControl?.setLabel(L10n.languageOptionLabel(.system, lang: lang), forSegment: 0)
+
+        // Card 1
+        mainCard?.active = snap.observedState.isOn
+        headerMark?.contentTintColor = snap.observedState.isOn ? brandAccentSoft : .labelColor
+        keepAwakeLabel?.stringValue = L10n.keepAwakeToggleLabel(lang)
+        toggleSwitch?.state = snap.observedState.isOn ? .on : .off
+
+        switch snap.observedState {
+        case .off:
+            captionLabel?.stringValue = L10n.captionOff(lang)
+        case .on:
+            if snap.isAppManagingSleep {
+                captionLabel?.stringValue = L10n.captionOn(
+                    floorPercent: snap.settings.batteryFloorPercent,
+                    policy: snap.settings.unplugPolicy,
+                    lang: lang
+                )
+            } else {
+                captionLabel?.stringValue = L10n.captionExternalOn(lang)
+            }
+        case .unknown(let reason):
+            captionLabel?.stringValue = L10n.captionUnknown(reason: reason, lang: lang)
+        }
+
+        powerSummaryLabel?.stringValue = L10n.powerSummary(
+            battery: snap.battery,
+            isLPM: snap.isLowPowerMode,
+            lang: lang
+        )
+        thermalSummaryLabel?.stringValue = L10n.thermalStatusLabel(snap.thermalLevel, lang: lang)
+        thermalDisclaimerLabel?.stringValue = L10n.thermalBagDisclaimer(lang)
+        statusBannerLabel?.stringValue = snap.lastStatusMessage ?? ""
+
+        // Card 2 — Timer
+        timerSectionLabel?.stringValue = L10n.timerSectionLabel(lang)
+        timerPresetControl?.setLabel(L10n.timerPresetLabel(.off, lang: lang), forSegment: 0)
+        switch snap.activeTimerPreset {
+        case .off: timerPresetControl?.selectedSegment = 0
+        case .minutes30: timerPresetControl?.selectedSegment = 1
+        case .hours1: timerPresetControl?.selectedSegment = 2
+        case .hours2: timerPresetControl?.selectedSegment = 3
+        case .hours4: timerPresetControl?.selectedSegment = 4
+        case .hours8: timerPresetControl?.selectedSegment = 5
+        case .custom: timerPresetControl?.selectedSegment = -1
+        }
+        customTimerField?.placeholderString = L10n.customTimerPlaceholder(lang)
+        customTimerApplyButton?.title = L10n.applyButton(lang)
+        updateCountdownLabel()
+
+        // Card 3 — Power & Floor
+        powerSectionLabel?.stringValue = L10n.powerSectionLabel(lang)
+        unplugPolicyLabel?.stringValue = L10n.unplugPolicyLabel(lang)
+        unplugPolicyControl?.setLabel(L10n.unplugPolicyShortLabel(.restoreSleep, lang: lang), forSegment: 0)
+        unplugPolicyControl?.setLabel(
+            L10n.unplugPolicyShortLabel(.timed(minutes: KeepWorkingConstants.defaultUnplugTimerMinutes), lang: lang),
+            forSegment: 1
+        )
+        unplugPolicyControl?.setLabel(L10n.unplugPolicyShortLabel(.continueOnBattery, lang: lang), forSegment: 2)
+        switch snap.settings.unplugPolicy {
+        case .restoreSleep: unplugPolicyControl?.selectedSegment = 0
+        case .timed: unplugPolicyControl?.selectedSegment = 1
+        case .continueOnBattery: unplugPolicyControl?.selectedSegment = 2
+        }
+
+        floorLabel?.stringValue = L10n.batteryFloorLabel(lang)
+        floorValueLabel?.stringValue = "\(snap.settings.batteryFloorPercent)%"
+        floorSlider?.doubleValue = Double(snap.settings.batteryFloorPercent)
+        if snap.settings.batteryFloorPercent < KeepWorkingConstants.batteryFloorLowWarningThreshold {
+            floorWarningLabel?.stringValue = L10n.lowFloorSafetyHint(
+                percent: snap.settings.batteryFloorPercent,
+                lang: lang
+            )
+        } else {
+            floorWarningLabel?.stringValue = ""
+        }
+
+        // Card 4 — Startup
+        startupSectionLabel?.stringValue = L10n.startupSectionLabel(lang)
+        loginLabel?.stringValue = L10n.launchAtLoginLabel(lang)
+        loginSwitch?.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        autoRestoreLabel?.stringValue = L10n.autoRestoreLabel(lang)
+        autoRestoreSwitch?.state = snap.settings.autoRestoreAtLogin ? .on : .off
+
+        // Card 5 — Monitors
+        monitorsSectionLabel?.stringValue = L10n.monitorsSectionLabel(lang)
+        networkMonitorLabel?.stringValue = L10n.networkMonitorLabel(lang)
+        networkMonitorSwitch?.state = snap.settings.networkMonitoringEnabled ? .on : .off
+        networkStatusLabel?.stringValue = L10n.networkStatusText(
+            snap.networkStatus,
+            enabled: snap.settings.networkMonitoringEnabled,
+            lang: lang
+        )
+        appMonitorLabel?.stringValue = L10n.appMonitorLabel(lang)
+        appMonitorSwitch?.state = snap.settings.appMonitoringEnabled ? .on : .off
+        customAppField?.placeholderString = L10n.customAppPlaceholder(lang)
+
+        let runningByID = Dictionary(uniqueKeysWithValues: snap.watchedAppStatuses.map { ($0.spec.id, $0.isRunning) })
+        for spec in snap.settings.watchedApps {
+            if let btn = watchedAppButtons[spec.id] {
+                btn.state = spec.enabled ? .on : .off
+                btn.isEnabled = snap.settings.appMonitoringEnabled
+                if snap.settings.appMonitoringEnabled, spec.enabled, let isRunning = runningByID[spec.id] {
+                    btn.title = L10n.watchedAppStateText(name: spec.displayName, running: isRunning, lang: lang)
+                } else {
+                    btn.title = spec.displayName
+                }
+            }
+        }
+
+        // Footer
+        migrateButton?.title = L10n.migrateSleeplessButton(lang)
+        quitButton?.title = L10n.quitButton(lang)
+    }
+
     private func pulseStatusItem() {
         guard let b = statusItem.button else { return }
         b.wantsLayer = true
@@ -437,261 +1293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
         b.layer?.add(pulse, forKey: "statePulse")
     }
-
-    @objc private func poll() { refresh() }
-
-    // MARK: - Auto-off timer (Feature 1)
-    @objc private func autoOffChanged(_ sender: NSSegmentedControl) {
-        switch sender.selectedSegment {
-        case 1: autoOffMinutes = 60
-        case 2: autoOffMinutes = 120
-        default: autoOffMinutes = 0
-        }
-        if isOn, autoOffMinutes > 0 {
-            startKeepAwakeTimer(minutes: autoOffMinutes)
-        } else {
-            cancelKeepAwakeTimer()
-            updateCountdownLabel()
-        }
-    }
-
-    private func startKeepAwakeTimer(minutes: Int) {
-        cancelKeepAwakeTimer()
-        guard minutes > 0, isOn else { updateCountdownLabel(); return }
-        let seconds = TimeInterval(minutes * 60)
-        timerEndDate = Date().addingTimeInterval(seconds)
-        keepAwakeTimer = Timer.scheduledTimer(timeInterval: seconds, target: self,
-                                              selector: #selector(keepAwakeTimerFired), userInfo: nil, repeats: false)
-        if popover.isShown { startCountdownTicker() }
-        updateCountdownLabel()
-    }
-
-    private func cancelKeepAwakeTimer() {
-        keepAwakeTimer?.invalidate(); keepAwakeTimer = nil
-        countdownTicker?.invalidate(); countdownTicker = nil
-        timerEndDate = nil
-    }
-
-    @objc private func keepAwakeTimerFired() {
-        setDisableSleep(false)
-        cancelKeepAwakeTimer()
-        autoOffMinutes = 0
-        autoOffControl?.selectedSegment = 0
-        applyUI(on: readSleepDisabled())
-        notify("Auto-off timer ended. Sleepless turned off.")
-    }
-
-    private func startCountdownTicker() {
-        countdownTicker?.invalidate()
-        countdownTicker = Timer.scheduledTimer(timeInterval: 1, target: self,
-                                               selector: #selector(countdownTick), userInfo: nil, repeats: true)
-    }
-
-    @objc private func countdownTick() { updateCountdownLabel() }
-
-    private func updateCountdownLabel() {
-        guard let end = timerEndDate, isOn else { countdownLabel?.stringValue = ""; return }
-        let remaining = Int(end.timeIntervalSinceNow.rounded())
-        guard remaining > 0 else { countdownLabel?.stringValue = ""; return }
-        let h = remaining / 3600, m = (remaining % 3600) / 60, s = remaining % 60
-        let t = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
-        countdownLabel?.stringValue = "Auto-off in \(t)"
-    }
-
-    // MARK: - Launch at login (Feature 2) — OFF by default; never re-enables sleep prevention
-    @objc private func loginToggled(_ sender: NSSwitch) {
-        do {
-            if sender.state == .on { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
-        } catch {
-            NSLog("Sleepless: login item update failed: %@", error.localizedDescription)
-            notify("Couldn't update Launch at login.")
-        }
-        sender.state = loginItemEnabled() ? .on : .off
-    }
-
-    private func loginItemEnabled() -> Bool { SMAppService.mainApp.status == .enabled }
-
-    // MARK: - Core state sync
-    @objc private func refresh() {
-        let on = readSleepDisabled()
-        applyUI(on: on)
-        if on { enforceSafetyNets() }
-    }
-
-    private func applyUI(on: Bool) {
-        isOn = on
-        if !on { cancelKeepAwakeTimer() }   // going OFF clears any countdown/timer
-        // ARMED = kept awake while actively discharging on battery, so the
-        // auto-off safety net is live. Distinct menu-bar glyph (cup + dot).
-        var armed = false
-        if on {
-            let (onBattery, discharging, _) = batteryStatus()
-            armed = onBattery && discharging
-        }
-        if let button = statusItem.button {
-            let newImage = on ? (armed ? armedGlyph : onGlyph) : offGlyph
-            if button.image !== newImage {   // state (cup shape) changed -> swap + pulse
-                button.image = newImage
-                pulseStatusItem()
-            }
-            button.toolTip = on
-                ? (armed
-                    ? "Sleepless: on (battery). Auto-off at \(batteryFloorPercent)% or in Low Power Mode."
-                    : "Sleepless: on. Stays awake with the lid closed.")
-                : "Sleepless: off. Sleeps normally."
-        }
-        toggleSwitch?.state = on ? .on : .off
-        // Brand-violet accent communicates the privileged "awake" state at a glance.
-        mainCard?.active = on
-        headerMark?.contentTintColor = on ? brandAccentSoft : .labelColor
-        renderText()
-        updateCountdownLabel()
-    }
-
-    // Update text labels only (no pmset subprocess; safe to call on every slider tick).
-    private func renderText() {
-        floorValueLabel?.stringValue = "\(batteryFloorPercent)%"
-        captionLabel?.stringValue = isOn
-            ? "Stays awake when the lid is closed. Turns off at \(batteryFloorPercent)% battery or in Low Power Mode."
-            : "Sleeps normally when you close the lid."
-    }
-
-    @objc private func floorSliderChanged(_ sender: NSSlider) {
-        let v = min(max(Int(sender.doubleValue.rounded()), floorMin), floorMax)
-        if v != batteryFloorPercent {
-            batteryFloorPercent = v
-            UserDefaults.standard.set(v, forKey: floorKey)
-        }
-        renderText()
-    }
-
-    // Result of the privileged keep-awake toggle, based on sudo's REAL exit status — not on a
-    // second, independent state read. `.ok` = the command ran; `.grantMissing` = the passwordless
-    // sudoers grant isn't installed (sudo -n refused), the one case that warrants setup; `.failed`
-    // = any other error. Using sudo's own result (instead of re-reading SleepDisabled) is the fix:
-    // a safety net flipping sleep back on must never look like "permission missing" and re-prompt.
-    private enum ToggleResult: Equatable { case ok, grantMissing, failed(String) }
-
-    @discardableResult
-    private func setDisableSleep(_ on: Bool) -> ToggleResult {
-        // sudo -n: never prompt (GUI app has no TTY). The exact argument vector matches the
-        // NOPASSWD sudoers grant, so this runs without a password.
-        let (exit, _, err) = runPrivileged(["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"])
-        let result: ToggleResult
-        if exit == 0 {
-            result = .ok
-        } else if err.range(of: "a password is required", options: .caseInsensitive) != nil
-               || err.range(of: "not allowed", options: .caseInsensitive) != nil
-               || err.range(of: "may not run", options: .caseInsensitive) != nil {
-            result = .grantMissing   // grant absent/removed -> sudo -n refused to run passwordless
-        } else {
-            result = .failed(err.isEmpty ? "exit \(exit)" : err.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return result
-    }
-
-    // Run a privileged command via sudo, capturing exit status + stderr (which the generic
-    // runCapture discards). stdin is /dev/null so a GUI process with no controlling TTY can
-    // never block on a prompt. This is what lets the app KNOW whether its own toggle worked.
-    private func runPrivileged(_ args: [String]) -> (exit: Int32, out: String, err: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = args
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
-        env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
-        process.environment = env
-        let outPipe = Pipe(), errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
-        do { try process.run() }
-        catch {
-            NSLog("Sleepless: failed to launch sudo: %@", error.localizedDescription)
-            return (-1, "", "launch failed: \(error.localizedDescription)")
-        }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus,
-                String(data: outData, encoding: .utf8) ?? "",
-                String(data: errData, encoding: .utf8) ?? "")
-    }
-
-    // MARK: - Battery + Low-Power-Mode safety nets (silent; no extra UI) — Feature 3
-    private func enforceSafetyNets() {
-        let (onBattery, discharging, percent) = batteryStatus()
-        guard onBattery, discharging else { return }
-        // Hard battery floor ALWAYS wins, even over a deliberate turn-on: never drain to empty.
-        if percent <= batteryFloorPercent {
-            setDisableSleep(false); userForcedOn = false
-            applyUI(on: readSleepDisabled())
-            notify("Battery low (\(percent)%). Sleepless turned off.")
-            return
-        }
-        // Low Power Mode auto-off, UNLESS the user deliberately chose to keep awake this session.
-        if ProcessInfo.processInfo.isLowPowerModeEnabled && !userForcedOn {
-            setDisableSleep(false)
-            applyUI(on: readSleepDisabled())
-            notify("Low Power Mode on. Sleepless turned off.")
-        }
-    }
-
-    // MARK: - Readers (no root needed)
-    private func readSleepDisabled() -> Bool {
-        let out = runCapture("/usr/bin/pmset", ["-g"])
-        for line in out.split(whereSeparator: { $0 == "\n" }) {
-            if line.range(of: "SleepDisabled", options: .caseInsensitive) != nil {
-                let toks = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-                if let last = toks.last { return last == "1" }
-            }
-        }
-        return false   // line absent -> OFF
-    }
-
-    private func batteryStatus() -> (onBattery: Bool, discharging: Bool, percent: Int) {
-        let out = runCapture("/usr/bin/pmset", ["-g", "batt"])
-        let onBattery = out.contains("Battery Power")
-        let discharging = out.range(of: "discharging", options: .caseInsensitive) != nil
-        var percent = 100
-        for tok in out.split(whereSeparator: { " \t\n;".contains($0) }) {
-            if tok.hasSuffix("%"), let v = Int(tok.dropLast()) { percent = v; break }
-        }
-        return (onBattery, discharging, percent)
-    }
-
-    // MARK: - Notification (mirrors Nexus' osascript approach)
-    private func notify(_ message: String) {
-        let script = "display notification \"\(message)\" with title \"Sleepless\" sound name \"Tink\""
-        _ = runCapture("/usr/bin/osascript", ["-e", script])
-    }
-
-    // MARK: - Process runner (explicit PATH/HOME; captures stdout)
-    @discardableResult
-    private func runCapture(_ launchPath: String, _ args: [String]) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: launchPath)
-        process.arguments = args
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
-        env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
-        process.environment = env
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        do { try process.run() }
-        catch { NSLog("Sleepless: failed to launch %@: %@", launchPath, error.localizedDescription); return "" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    @objc private func quit() { NSApp.terminate(nil) }
 }
 
 @main
-enum SleeplessApp {
+enum KeepWorkingApp {
     @MainActor
     static func main() {
         let app = NSApplication.shared
